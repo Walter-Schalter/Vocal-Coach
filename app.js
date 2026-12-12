@@ -515,6 +515,18 @@ function stopRecording() {
 }
 
 // --- AUTO-OCTAVE ENTRY LOCK ---
+function recenterCameraForOctaveShift() {
+  if (!state.parsedSong || !state.syncEngine || state.songMode !== 'notes') return;
+  const t = state.syncEngine.getState().songTime;
+  const nearNotes = state.parsedSong.notes.filter(
+    (n) => n.endSec >= t - 1.5 && n.startSec <= t + 4.0 && n.type !== 'freestyle'
+  );
+  if (nearNotes.length) {
+    const shiftedMidis = nearNotes.map((n) => computeShiftedTargetMidi(n.midi, state.octaveShift));
+    state.cameraMidiCenter = (Math.min(...shiftedMidis) + Math.max(...shiftedMidis)) / 2;
+  }
+}
+
 function applyTakeAutoOctaveShift(shift) {
   state.octaveShift = shift;
   state.octaveAutoLockedForTake = true;
@@ -523,18 +535,10 @@ function applyTakeAutoOctaveShift(shift) {
   }
   // Bisherige Vorab-Färbungen vor dem Einstiegs-Lock bereinigen
   state.noteFeedback.clear();
-
-  if (state.parsedSong && state.syncEngine) {
-    const t = state.syncEngine.getState().songTime;
-    const nearNotes = state.parsedSong.notes.filter(
-      (n) => n.endSec >= t - 1.5 && n.startSec <= t + 4.0 && n.type !== 'freestyle'
-    );
-    if (nearNotes.length) {
-      const shiftedMidis = nearNotes.map((n) => computeShiftedTargetMidi(n.midi, shift));
-      state.cameraMidiCenter = (Math.min(...shiftedMidis) + Math.max(...shiftedMidis)) / 2;
-    }
+  if (state.coachEngine && state.coachEngine.scoredSamples <= 15) {
+    state.coachEngine.reset();
   }
-
+  recenterCameraForOctaveShift();
   updateOctaveButtonsUI();
 }
 
@@ -1250,37 +1254,50 @@ function drawSmoothPitchCurve(ctx, songTime, secBehind, playheadX, pxPerSec, mid
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    for (let i = 1; i < currentSegment.length; i += 1) {
-      const pPrev = currentSegment[i - 1];
-      const pCurr = currentSegment[i];
-      const pNext = currentSegment[i + 1];
+    const pts = currentSegment.map((pt) => ({
+      x: playheadX + (pt.songTime - songTime) * pxPerSec,
+      y: midiToY(pt.midi),
+      state: pt.state
+    }));
 
-      const x0 = playheadX + (pPrev.songTime - songTime) * pxPerSec;
-      const y0 = midiToY(pPrev.midi);
-      const x1 = playheadX + (pCurr.songTime - songTime) * pxPerSec;
-      const y1 = midiToY(pCurr.midi);
-
-      ctx.strokeStyle = getColorForState(pCurr.state);
+    if (pts.length === 2) {
+      ctx.strokeStyle = getColorForState(pts[1].state);
       ctx.beginPath();
-      if (i === 1) {
-        ctx.moveTo(x0, y0);
-      } else {
-        const pPrev2 = currentSegment[i - 2];
-        const xm0 = (playheadX + (pPrev2.songTime - songTime) * pxPerSec + x0) * 0.5;
-        const ym0 = (midiToY(pPrev2.midi) + y0) * 0.5;
-        ctx.moveTo(xm0, ym0);
-      }
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.stroke();
+      currentSegment = [];
+      return;
+    }
 
-      if (pNext) {
-        const x2 = playheadX + (pNext.songTime - songTime) * pxPerSec;
-        const y2 = midiToY(pNext.midi);
-        ctx.quadraticCurveTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5);
-        ctx.quadraticCurveTo(x1, y1, (x1 + x2) * 0.5, (y1 + y2) * 0.5);
-      } else {
-        ctx.quadraticCurveTo(x0, y0, x1, y1);
-      }
+    // Erstes Halb-Segment (Startpunkt -> erster Mittelpunkt)
+    ctx.strokeStyle = getColorForState(pts[1].state);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+    ctx.stroke();
+
+    // Innere geglättete Kurven-Segmente (Mittelpunkt -> Mittelpunkt über Stützpunkt)
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const xm0 = (pts[i - 1].x + pts[i].x) * 0.5;
+      const ym0 = (pts[i - 1].y + pts[i].y) * 0.5;
+      const xm1 = (pts[i].x + pts[i + 1].x) * 0.5;
+      const ym1 = (pts[i].y + pts[i + 1].y) * 0.5;
+
+      ctx.strokeStyle = getColorForState(pts[i].state);
+      ctx.beginPath();
+      ctx.moveTo(xm0, ym0);
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, xm1, ym1);
       ctx.stroke();
     }
+
+    // Letztes Halb-Segment (letzter Mittelpunkt -> Endpunkt)
+    const last = pts.length - 1;
+    ctx.strokeStyle = getColorForState(pts[last].state);
+    ctx.beginPath();
+    ctx.moveTo((pts[last - 1].x + pts[last].x) * 0.5, (pts[last - 1].y + pts[last].y) * 0.5);
+    ctx.lineTo(pts[last].x, pts[last].y);
+    ctx.stroke();
 
     currentSegment = [];
   };
@@ -2323,6 +2340,7 @@ function bindEvents() {
         }
       }
       state.noteFeedback.clear();
+      recenterCameraForOctaveShift();
       updateOctaveButtonsUI();
     });
   });
