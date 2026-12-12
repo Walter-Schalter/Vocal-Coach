@@ -57,33 +57,26 @@ function txComplete(tx) {
   });
 }
 
-function buildSongRecord(entry, parsed) {
-  return {
-    id: entry.id,
-    mode: parsed.mode || 'notes',
-    source: entry.isDemo ? 'demo' : 'ultrastar',
-    title: parsed.meta.title,
-    artist: parsed.meta.artist,
-    genre: parsed.meta.genre || '',
-    language: parsed.meta.language || '',
-    bpm: parsed.meta.bpm,
-    gapMs: parsed.meta.gapMs,
-    durationSec: parsed.durationSec,
-    minMidi: parsed.minMidi,
-    maxMidi: parsed.maxMidi,
-    medianMidi: parsed.medianMidi,
-    lineCount: parsed.lines.length,
-    noteCount: parsed.notes.length,
-    rawText: entry.rawText,
-    isDemo: Boolean(entry.isDemo),
-    octaveOverride: entry.octaveOverride ?? null,
-    bestScore: entry.bestScore ?? null,
-    playCount: entry.playCount ?? 0,
-    hasAudio: Boolean(entry.hasAudio),
-    audioName: entry.audioName || '',
-    createdAt: entry.createdAt || Date.now(),
-    updatedAt: Date.now()
-  };
+export async function cleanupLegacyUltraStarSongs() {
+  const db = await openDB();
+  const tx = db.transaction(['songs', 'audioBlobs'], 'readwrite');
+  const songStore = tx.objectStore('songs');
+  const audioStore = tx.objectStore('audioBlobs');
+  const all = await reqToPromise(songStore.getAll());
+
+  for (const song of all) {
+    const isLegacy =
+      song.source === 'demo' ||
+      song.source === 'ultrastar' ||
+      song.mode === 'notes' ||
+      (!song.syncedLyrics && !song.plainLyrics && typeof song.rawText === 'string');
+    if (isLegacy) {
+      songStore.delete(song.id);
+      audioStore.delete(song.id);
+    }
+  }
+
+  await txComplete(tx);
 }
 
 export async function getAllSongs() {
@@ -102,136 +95,28 @@ export async function getSong(id) {
 export async function saveSong(songRecord) {
   const db = await openDB();
   const tx = db.transaction('songs', 'readwrite');
+  const now = Date.now();
+  const generatedId =
+    songRecord.id ||
+    (songRecord.lrclibId
+      ? `lrclib:${songRecord.lrclibId}`
+      : `song:${now}:${Math.random().toString(36).slice(2, 7)}`);
   const record = {
     ...songRecord,
-    updatedAt: Date.now()
+    id: generatedId,
+    createdAt: songRecord.createdAt || now,
+    updatedAt: now
   };
   tx.objectStore('songs').put(record);
   await txComplete(tx);
   return record;
 }
 
-export async function updateSongOctave(id, octaveOverride) {
-  const db = await openDB();
-  const tx = db.transaction('songs', 'readwrite');
-  const store = tx.objectStore('songs');
-  const existing = await reqToPromise(store.get(id));
-  if (!existing) {
-    await txComplete(tx);
-    return null;
-  }
-  existing.octaveOverride = octaveOverride;
-  existing.updatedAt = Date.now();
-  store.put(existing);
-  await txComplete(tx);
-  return existing;
-}
-
 export async function deleteSong(id) {
   const db = await openDB();
-  const tx = db.transaction(['songs', 'audioBlobs', 'sessions'], 'readwrite');
+  const tx = db.transaction(['songs', 'audioBlobs'], 'readwrite');
   tx.objectStore('songs').delete(id);
   tx.objectStore('audioBlobs').delete(id);
-
-  const sessionStore = tx.objectStore('sessions');
-  const index = sessionStore.index('bySongId');
-  const cursorReq = index.openKeyCursor(IDBKeyRange.only(id));
-  await new Promise((resolve, reject) => {
-    cursorReq.onsuccess = (event) => {
-      const cursor = event.target.result;
-      if (cursor) {
-        sessionStore.delete(cursor.primaryKey);
-        cursor.continue();
-      } else {
-        resolve();
-      }
-    };
-    cursorReq.onerror = () => reject(cursorReq.error);
-  });
-
-  await txComplete(tx);
-}
-
-export async function seedDemoSongsIfNeeded(demoEntries, parserFn) {
-  const existing = await getAllSongs();
-  let alreadySeeded = false;
-  try {
-    alreadySeeded = localStorage.getItem('vc_demos_seeded') === '1';
-  } catch {
-    alreadySeeded = false;
-  }
-
-  if (existing.length > 0 || alreadySeeded) {
-    return existing;
-  }
-
-  return restoreDemoSongs(demoEntries, parserFn);
-}
-
-export async function restoreDemoSongs(demoEntries, parserFn) {
-  const db = await openDB();
-  const tx = db.transaction('songs', 'readwrite');
-  const store = tx.objectStore('songs');
-
-  for (const entry of demoEntries) {
-    const existing = await reqToPromise(store.get(entry.id));
-    if (!existing) {
-      const parsed = parserFn(entry.rawText);
-      store.put(buildSongRecord(entry, parsed));
-    }
-  }
-  await txComplete(tx);
-
-  try {
-    localStorage.setItem('vc_demos_seeded', '1');
-  } catch {
-    // Ignorieren, falls localStorage deaktiviert ist
-  }
-
-  return getAllSongs();
-}
-
-export async function saveSongAudio(songId, fileBlob, fileName) {
-  const db = await openDB();
-  const tx = db.transaction(['audioBlobs', 'songs'], 'readwrite');
-  tx.objectStore('audioBlobs').put({
-    songId,
-    blob: fileBlob,
-    fileName: fileName || 'Instrumental',
-    mimeType: fileBlob.type || 'audio/mpeg',
-    savedAt: Date.now()
-  });
-
-  const songStore = tx.objectStore('songs');
-  const song = await reqToPromise(songStore.get(songId));
-  if (song) {
-    song.hasAudio = true;
-    song.audioName = fileName || 'Instrumental';
-    song.updatedAt = Date.now();
-    songStore.put(song);
-  }
-
-  await txComplete(tx);
-}
-
-export async function getSongAudio(songId) {
-  const db = await openDB();
-  const tx = db.transaction('audioBlobs', 'readonly');
-  return reqToPromise(tx.objectStore('audioBlobs').get(songId));
-}
-
-export async function deleteSongAudio(songId) {
-  const db = await openDB();
-  const tx = db.transaction(['audioBlobs', 'songs'], 'readwrite');
-  tx.objectStore('audioBlobs').delete(songId);
-  const songStore = tx.objectStore('songs');
-  const song = await reqToPromise(songStore.get(songId));
-  if (song) {
-    song.hasAudio = false;
-    song.audioName = '';
-    song.updatedAt = Date.now();
-    songStore.put(song);
-  }
   await txComplete(tx);
 }
 
@@ -254,51 +139,62 @@ export async function saveVoiceProfile(profile) {
   return record;
 }
 
-export async function saveSessionResult(session) {
+export async function saveTakeSession(session) {
   const db = await openDB();
-  const tx = db.transaction(['sessions', 'songs'], 'readwrite');
-  const sessionStore = tx.objectStore('sessions');
-  const songStore = tx.objectStore('songs');
+  const tx = db.transaction('sessions', 'readwrite');
+  const store = tx.objectStore('sessions');
 
-  const sessionRecord = {
-    ...session,
+  const record = {
+    songId: session.songId || null,
+    songTitle: session.songTitle || 'Freies Singen',
+    songArtist: session.songArtist || '',
+    modeLabel: session.modeLabel || 'Singen',
+    durationSec: session.durationSec || 0,
+    stabilityPct: session.stabilityPct ?? 0,
+    minNote: session.minNote || '–',
+    maxNote: session.maxNote || '–',
+    rangeText: session.rangeText || '–',
+    saggingPhrases: session.saggingPhrases ?? 0,
+    aiScore: session.aiScore ?? null,
+    aiFeedback: session.aiFeedback || null,
     createdAt: Date.now()
   };
-  sessionStore.add(sessionRecord);
 
-  let isNewHighscore = false;
-  let bestScore = session.overallScore;
-
-  if (session.songId) {
-    const song = await reqToPromise(songStore.get(session.songId));
-    if (song) {
-      const prevBest = typeof song.bestScore === 'number' ? song.bestScore : -1;
-      if (session.overallScore > prevBest) {
-        song.bestScore = session.overallScore;
-        isNewHighscore = true;
-      }
-      bestScore = song.bestScore;
-      song.playCount = (song.playCount || 0) + 1;
-      song.updatedAt = Date.now();
-      songStore.put(song);
-    }
-  }
-
+  const id = await reqToPromise(store.add(record));
   await txComplete(tx);
-  return { isNewHighscore, bestScore };
+  return { ...record, id };
 }
 
-export async function getRecentSessions(limit = 15) {
+export async function updateTakeSessionAiFeedback(sessionId, aiFeedback) {
+  if (!sessionId || !aiFeedback) return null;
+  const db = await openDB();
+  const tx = db.transaction('sessions', 'readwrite');
+  const store = tx.objectStore('sessions');
+  const existing = await reqToPromise(store.get(sessionId));
+  if (!existing) {
+    await txComplete(tx);
+    return null;
+  }
+
+  existing.aiScore = typeof aiFeedback.score === 'number' ? aiFeedback.score : null;
+  existing.aiFeedback = aiFeedback;
+  existing.aiUpdatedAt = Date.now();
+  store.put(existing);
+
+  await txComplete(tx);
+  return existing;
+}
+
+export async function getRecentSessions(limit = 20) {
   const db = await openDB();
   const tx = db.transaction('sessions', 'readonly');
   const all = await reqToPromise(tx.objectStore('sessions').getAll());
   return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, limit);
 }
 
-export async function getSongSessions(songId, limit = 10) {
+export async function deleteSession(id) {
   const db = await openDB();
-  const tx = db.transaction('sessions', 'readonly');
-  const index = tx.objectStore('sessions').index('bySongId');
-  const matches = await reqToPromise(index.getAll(IDBKeyRange.only(songId)));
-  return matches.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, limit);
+  const tx = db.transaction('sessions', 'readwrite');
+  tx.objectStore('sessions').delete(id);
+  await txComplete(tx);
 }

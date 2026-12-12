@@ -2,7 +2,7 @@
   "id": "./",
   "name": "StimmCoach – Persönlicher Gesangstrainer",
   "short_name": "StimmCoach",
-  "description": "Offline-fähiger Echtzeit-Gesangstrainer für UltraStar-Songs und LRCLIB-Songtexte mit Tonhöhen-Erkennung, Stimmregister-Analyse und Live-Coaching.",
+  "description": "Offline-fähiger Mobile-Gesangstrainer mit Live-Tonhöhen- & Stabilitäts-Tracking, LRCLIB-Songtexten und echtem KI-Audio-Coaching.",
   "lang": "de",
   "start_url": "./",
   "scope": "./",

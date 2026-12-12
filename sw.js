@@ -1,7 +1,7 @@
 /* StimmCoach Service Worker – strikt isoliert auf Scope './' und Präfix 'vocal-coach-cache-' */
 
 const CACHE_PREFIX = 'vocal-coach-cache-';
-const CACHE_NAME = 'vocal-coach-cache-v3';
+const CACHE_NAME = 'vocal-coach-cache-v4';
 
 const PRECACHE_URLS = [
   './',
@@ -9,10 +9,7 @@ const PRECACHE_URLS = [
   './styles.css',
   './db.js',
   './dsp-worklet.js',
-  './ultrastar-parser.js',
-  './lrc-parser.js',
-  './sync-engine.js',
-  './coach-rules.js',
+  './ai-coach.js',
   './app.js',
   './manifest.json',
   './icons/icon.svg',
@@ -75,7 +72,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // App-Ressourcen: Network-First mit Offline-Cache-Fallback (verhindert HTML/JS-Versionskonflikte)
+  // App-Ressourcen: Network-First mit Offline-Cache-Fallback
   event.respondWith(
     fetch(request)
       .then((networkResponse) => {

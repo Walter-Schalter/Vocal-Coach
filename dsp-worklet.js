@@ -1,4 +1,4 @@
-/* Echtzeit-Audio-DSP-Core im AudioWorkletProcessor (keine Allokationen in process()) */
+/* Schlanker, extrem stabiler Echtzeit-Pitch-Tracker im AudioWorkletProcessor (keine Allokationen in process()) */
 
 function clamp(value, min, max) {
   return value < min ? min : value > max ? max : value;
@@ -9,7 +9,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     super();
 
     this.windowSize = 2048;
-    this.halfWindow = this.windowSize >> 1;
     this.hopSize = Math.max(512, Math.round(sampleRate / 50));
     this.decFactor = sampleRate > 64000 ? 4 : 2;
     this.effSr = sampleRate / this.decFactor;
@@ -34,71 +33,22 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.candVal = new Float32Array(this.maxCandidates);
     this.candF0 = new Float32Array(this.maxCandidates);
 
-    // Hann-Fenster & Radix-2 FFT-Tabellen vorab berechnen
-    this.hann = new Float32Array(this.windowSize);
-    for (let i = 0; i < this.windowSize; i += 1) {
-      this.hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.windowSize - 1)));
-    }
-
-    this.fftReal = new Float32Array(this.windowSize);
-    this.fftImag = new Float32Array(this.windowSize);
-    this.mag = new Float32Array(this.halfWindow);
-
-    this.bitRev = new Uint16Array(this.windowSize);
-    const bits = Math.round(Math.log2(this.windowSize));
-    for (let i = 0; i < this.windowSize; i += 1) {
-      let x = i;
-      let y = 0;
-      for (let b = 0; b < bits; b += 1) {
-        y = (y << 1) | (x & 1);
-        x >>= 1;
-      }
-      this.bitRev[i] = y;
-    }
-
-    this.twiddleCos = new Float32Array(this.halfWindow);
-    this.twiddleSin = new Float32Array(this.halfWindow);
-    for (let i = 0; i < this.halfWindow; i += 1) {
-      const angle = (-2 * Math.PI * i) / this.windowSize;
-      this.twiddleCos[i] = Math.cos(angle);
-      this.twiddleSin[i] = Math.sin(angle);
-    }
-
-    // Kalibrierungs-Standardwerte (werden per Port aktualisiert)
-    this.passaggioHz = 246.94; // B3
-    this.chestSpectralRatio = 4.0;
-    this.passaggioSpectralRatio = -1.0;
-    this.headSpectralRatio = -6.0;
     this.noiseFloorDb = -42.0;
 
-    // 5-Frame-Medianfilter & Kontinuitäts-Tracking gegen Oktavsprünge / Zickzack
+    // 5-Frame-Medianfilter, Kontinuitäts-Tracking & 60-ms-Konsonanten-Onset-Filter
     this.f0Buf = new Float64Array(5);
     this.f0Sort = new Float64Array(5);
     this.f0WriteIdx = 0;
     this.voicedStreak = 0;
     this.prevVoicedF0 = 0;
     this.unvoicedGapFrames = 0;
-
-    this.emaHeadScore = 0.25;
-    this.emaHnr = 14.0;
-    this.hasEma = false;
+    this.onsetTimeSec = -1;
+    this.onsetRefF0 = 0;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'calibration') {
-        if (Number.isFinite(msg.passaggioHz) && msg.passaggioHz > 60) {
-          this.passaggioHz = msg.passaggioHz;
-        }
-        if (Number.isFinite(msg.chestSpectralRatio)) {
-          this.chestSpectralRatio = msg.chestSpectralRatio;
-        }
-        if (Number.isFinite(msg.passaggioSpectralRatio)) {
-          this.passaggioSpectralRatio = msg.passaggioSpectralRatio;
-        }
-        if (Number.isFinite(msg.headSpectralRatio)) {
-          this.headSpectralRatio = msg.headSpectralRatio;
-        }
+      if (msg.type === 'config') {
         if (Number.isFinite(msg.noiseFloorDb)) {
           this.noiseFloorDb = msg.noiseFloorDb;
         }
@@ -112,11 +62,12 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.voicedStreak = 0;
     this.prevVoicedF0 = 0;
     this.unvoicedGapFrames = 0;
+    this.onsetTimeSec = -1;
+    this.onsetRefF0 = 0;
     this.f0WriteIdx = 0;
     this.samplesSinceHop = 0;
     this.filledSamples = 0;
     this.ringWriteIdx = 0;
-    this.hasEma = false;
     this.ring.fill(0);
     for (let i = 0; i < 5; i += 1) {
       this.f0Buf[i] = 0;
@@ -154,7 +105,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       const idx = (this.f0WriteIdx - 1 - i + 5) % 5;
       this.f0Sort[i] = this.f0Buf[idx];
     }
-    // Insertion Sort für N <= 5 ohne Heap-Allokation
     for (let i = 1; i < n; i += 1) {
       const key = this.f0Sort[i];
       let j = i - 1;
@@ -171,22 +121,23 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     return 0.5 * (this.f0Sort[hi - 1] + this.f0Sort[hi]);
   }
 
-  emitUnvoiced(rms, dbfs, confidence) {
+  emitUnvoiced(rms, dbfs, clarity) {
     this.voicedStreak = 0;
     this.unvoicedGapFrames += 1;
     if (this.unvoicedGapFrames >= 3) {
       this.prevVoicedF0 = 0;
+      this.onsetTimeSec = -1;
+      this.onsetRefF0 = 0;
     }
     this.port.postMessage({
       voiced: false,
       f0: 0,
-      confidence,
+      midi: 0,
+      nearestMidi: 0,
+      cents: 0,
+      clarity,
       rms,
       dbfs,
-      register: null,
-      hnr: 0,
-      spectralRatio: 0,
-      strainRisk: 0,
       timestamp: currentTime
     });
   }
@@ -197,7 +148,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     let sumSq = 0;
     let mean = 0;
 
-    // Ringpuffer linearisieren und DC-Offset schätzen
     for (let i = 0; i < N; i += 1) {
       const sample = this.ring[writeIdx];
       this.frame[i] = sample;
@@ -220,11 +170,40 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       return;
     }
 
-    // 1. YIN-Tonhöhenerkennung mit Kontinuitäts-Tracking
     const yinResult = this.detectPitchYin();
     if (!yinResult.voiced) {
-      this.emitUnvoiced(rms, dbfs, yinResult.confidence);
+      this.emitUnvoiced(rms, dbfs, yinResult.clarity);
       return;
+    }
+
+    // 60-ms-Konsonanten-Onset-Filter:
+    // Ignoriere in den ersten 60 ms nach einem Stimmeinsatz abrupte Sprünge >= 7 Halbtöne nach unten bei Klarheit < 0.88
+    if (this.voicedStreak === 0) {
+      if (yinResult.clarity < 0.88 && yinResult.f0 < 115) {
+        this.emitUnvoiced(rms, dbfs, yinResult.clarity);
+        return;
+      }
+      this.onsetTimeSec = currentTime;
+      this.onsetRefF0 = yinResult.f0;
+    } else if (this.onsetTimeSec >= 0) {
+      const elapsedOnsetMs = (currentTime - this.onsetTimeSec) * 1000;
+      if (elapsedOnsetMs >= 0 && elapsedOnsetMs <= 60 && this.onsetRefF0 > 0) {
+        const dropSemi = 12 * Math.log2(this.onsetRefF0 / yinResult.f0);
+        if (dropSemi >= 7.0 && yinResult.clarity < 0.88) {
+          this.port.postMessage({
+            voiced: false,
+            f0: 0,
+            midi: 0,
+            nearestMidi: 0,
+            cents: 0,
+            clarity: yinResult.clarity,
+            rms,
+            dbfs,
+            timestamp: currentTime
+          });
+          return;
+        }
+      }
     }
 
     // 5-Frame-Medianfilter gegen Oktavsprünge und einzelne Ausreißer
@@ -236,59 +215,19 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     const smoothF0 = this.medianOfLastFrames(this.voicedStreak);
     this.prevVoicedF0 = smoothF0;
 
-    // 2. FFT für Stimmregister (H1 vs. H2/H3) und Hochfrequenz-Hauchigkeit
-    this.computeFftMagnitudes();
-    const h1 = this.peakMagAtHz(smoothF0);
-    const h2 = this.peakMagAtHz(smoothF0 * 2);
-    const h3 = this.peakMagAtHz(smoothF0 * 3);
-    const h23 = Math.hypot(h2, h3);
-    const spectralRatio = 20 * Math.log10((h23 + 1e-9) / (h1 + 1e-9));
-
-    // Register-Klassifikation relativ zum kalibrierten Passaggio
-    const semiFromPassaggio = 12 * Math.log2(smoothF0 / this.passaggioHz);
-    const pitchFactor = clamp((semiFromPassaggio + 4) / 8, 0, 1);
-    const span = Math.max(4, this.chestSpectralRatio - this.headSpectralRatio);
-    const spectralFactor = clamp((this.chestSpectralRatio - spectralRatio) / span, 0, 1);
-    const rawHeadScore = 0.55 * pitchFactor + 0.45 * spectralFactor;
-
-    // 3. HNR (Harmonics-to-Noise Ratio) gegen Luftanteil/Hauchigkeit
-    const rawHnr = this.computeHnrDb(smoothF0);
-
-    if (!this.hasEma) {
-      this.emaHeadScore = rawHeadScore;
-      this.emaHnr = rawHnr;
-      this.hasEma = true;
-    } else {
-      this.emaHeadScore = 0.75 * this.emaHeadScore + 0.25 * rawHeadScore;
-      this.emaHnr = 0.75 * this.emaHnr + 0.25 * rawHnr;
-    }
-
-    let register = 'Brust';
-    if (this.emaHeadScore > 0.64) {
-      register = 'Kopf';
-    } else if (this.emaHeadScore >= 0.36) {
-      register = 'Mix';
-    }
-
-    // Press-Risiko in der Höhe: oberhalb des Passaggio mit schwerer Brust-Obertonlast und hoher Lautstärke
-    let strainRisk = 0;
-    if (semiFromPassaggio >= -1 && spectralFactor < 0.35 && dbfs > -24) {
-      const pitchPush = clamp((semiFromPassaggio + 1) / 5, 0.2, 1);
-      const chestHeavy = clamp((0.35 - spectralFactor) / 0.35, 0, 1);
-      const loudPush = clamp((dbfs + 24) / 14, 0.2, 1);
-      strainRisk = clamp(pitchPush * 0.45 + chestHeavy * 0.35 + loudPush * 0.2, 0, 1);
-    }
+    const midi = 69 + 12 * Math.log2(smoothF0 / 440);
+    const nearestMidi = Math.round(midi);
+    const cents = (midi - nearestMidi) * 100;
 
     this.port.postMessage({
       voiced: true,
       f0: smoothF0,
-      confidence: yinResult.confidence,
+      midi,
+      nearestMidi,
+      cents,
+      clarity: yinResult.clarity,
       rms,
       dbfs,
-      register,
-      hnr: this.emaHnr,
-      spectralRatio,
-      strainRisk,
       timestamp: currentTime
     });
   }
@@ -298,7 +237,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     const decSize = this.decSize;
     const N = this.windowSize;
 
-    // Sanfter Tiefpass + Dezimierung
     for (let i = 0; i < decSize; i += 1) {
       const base = i * decFactor;
       if (decFactor === 2) {
@@ -333,11 +271,9 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       diff[tau] = runningSum > 1e-12 ? (sum * tau) / runningSum : 1;
     }
 
-    // Alle lokalen Täler unter 0.28 sammeln (bis zu 12 Kandidaten)
     let candCount = 0;
     for (let tau = minTau + 1; tau < maxTau; tau += 1) {
-      if (diff[tau] < 0.28 && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
-        // Bei flachem Tal zum Minimum schreiten
+      if (diff[tau] < 0.26 && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
         while (tau + 1 < maxTau && diff[tau + 1] <= diff[tau]) {
           tau += 1;
         }
@@ -364,7 +300,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // Fallback auf globales Minimum, falls kein lokales Tal gefunden wurde
     if (candCount === 0) {
       let minVal = 1;
       let globalTau = minTau;
@@ -375,7 +310,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
         }
       }
       const f0 = this.effSr / globalTau;
-      if (minVal < 0.28 && Number.isFinite(f0) && f0 >= 65 && f0 <= 1100) {
+      if (minVal < 0.26 && Number.isFinite(f0) && f0 >= 65 && f0 <= 1100) {
         this.candTau[0] = globalTau;
         this.candVal[0] = minVal;
         this.candF0[0] = f0;
@@ -384,10 +319,9 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     }
 
     if (candCount === 0) {
-      return { voiced: false, f0: 0, confidence: 0 };
+      return { voiced: false, f0: 0, clarity: 0 };
     }
 
-    // Kontinuitäts-Gewichtung (Frequency-Tracking): Kandidaten innerhalb ±5 Halbtönen bevorzugen
     const hasHistory = this.prevVoicedF0 > 0 && this.unvoicedGapFrames < 3;
     let bestIdx = 0;
     let bestCost = Infinity;
@@ -398,31 +332,29 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       const tau = this.candTau[i];
       let cost = rawVal;
 
-      // Prüfen, ob es sich nur um das 2*T0-Subharmonik-Echo einer reinen doppelten Frequenz handelt
       let isSubharmonicEcho = false;
       for (let j = 0; j < candCount; j += 1) {
         if (j === i) continue;
         const ratio = this.candF0[j] / f0;
-        if (ratio >= 1.92 && ratio <= 2.08 && this.candVal[j] < 0.06) {
+        const mult = Math.round(ratio);
+        if (mult >= 2 && mult <= 8 && Math.abs(ratio - mult) <= 0.045 * mult && this.candVal[j] < 0.07) {
           isSubharmonicEcho = true;
           break;
         }
       }
 
       if (isSubharmonicEcho) {
-        cost += 0.2;
+        cost += 0.25;
       } else if (hasHistory) {
         const distSemi = Math.abs(12 * Math.log2(f0 / this.prevVoicedF0));
         if (distSemi <= 5.0) {
           cost -= 0.11 * (1 - distSemi / 5.0);
         } else if (Math.abs(distSemi - 12.0) <= 1.3) {
-          // Oktavsprung (z. B. f0 <-> 2*f0) gezielt bestrafen
           cost += 0.15;
         } else {
           cost += 0.05;
         }
       } else {
-        // Bei frischem Einsatz bevorzugen wir den kleinsten sauberen Tau-Dip statt 2*T0 (Halboktave)
         cost += 0.015 * (tau / maxTau);
       }
 
@@ -434,122 +366,13 @@ class VocalDspProcessor extends AudioWorkletProcessor {
 
     const chosenVal = this.candVal[bestIdx];
     const chosenF0 = this.candF0[bestIdx];
-    const confidence = clamp(1 - chosenVal, 0, 1);
+    const clarity = clamp(1 - chosenVal, 0, 1);
 
-    if (confidence < 0.75 || !Number.isFinite(chosenF0)) {
-      return { voiced: false, f0: 0, confidence };
+    if (clarity < 0.78 || !Number.isFinite(chosenF0)) {
+      return { voiced: false, f0: 0, clarity };
     }
 
-    return { voiced: true, f0: chosenF0, confidence };
-  }
-
-  computeFftMagnitudes() {
-    const N = this.windowSize;
-    for (let i = 0; i < N; i += 1) {
-      const rev = this.bitRev[i];
-      this.fftReal[rev] = this.frame[i] * this.hann[i];
-      this.fftImag[rev] = 0;
-    }
-
-    for (let size = 2; size <= N; size <<= 1) {
-      const half = size >> 1;
-      const step = N / size;
-      for (let i = 0; i < N; i += size) {
-        let k = 0;
-        for (let j = i; j < i + half; j += 1) {
-          const l = j + half;
-          const cos = this.twiddleCos[k];
-          const sin = this.twiddleSin[k];
-          const tr = this.fftReal[l] * cos - this.fftImag[l] * sin;
-          const ti = this.fftReal[l] * sin + this.fftImag[l] * cos;
-          this.fftReal[l] = this.fftReal[j] - tr;
-          this.fftImag[l] = this.fftImag[j] - ti;
-          this.fftReal[j] += tr;
-          this.fftImag[j] += ti;
-          k += step;
-        }
-      }
-    }
-
-    const halfN = this.halfWindow;
-    for (let i = 0; i < halfN; i += 1) {
-      this.mag[i] = Math.hypot(this.fftReal[i], this.fftImag[i]);
-    }
-  }
-
-  peakMagAtHz(targetHz) {
-    const binHz = sampleRate / this.windowSize;
-    const center = Math.round(targetHz / binHz);
-    if (center <= 0 || center >= this.halfWindow - 1) return 1e-9;
-
-    const lo = Math.max(1, center - 2);
-    const hi = Math.min(this.halfWindow - 2, center + 2);
-    let bestBin = lo;
-    let bestVal = this.mag[lo];
-    for (let k = lo + 1; k <= hi; k += 1) {
-      if (this.mag[k] > bestVal) {
-        bestVal = this.mag[k];
-        bestBin = k;
-      }
-    }
-
-    const m0 = this.mag[bestBin - 1];
-    const m1 = this.mag[bestBin];
-    const m2 = this.mag[bestBin + 1];
-    const denom = m0 - 2 * m1 + m2;
-    if (Math.abs(denom) > 1e-9) {
-      const p = (0.5 * (m0 - m2)) / denom;
-      if (Math.abs(p) < 1) {
-        return Math.max(bestVal, m1 - 0.25 * (m0 - m2) * p);
-      }
-    }
-    return Math.max(bestVal, 1e-9);
-  }
-
-  computeHnrDb(f0) {
-    const N = this.windowSize;
-    const tau0 = Math.round(sampleRate / f0);
-    let timeHnrDb = 12;
-
-    if (tau0 >= 8 && tau0 < N - 64) {
-      const limit = N - tau0;
-      let acf = 0;
-      let e1 = 0;
-      let e2 = 0;
-      for (let i = 0; i < limit; i += 1) {
-        const a = this.frame[i];
-        const b = this.frame[i + tau0];
-        acf += a * b;
-        e1 += a * a;
-        e2 += b * b;
-      }
-      const denom = Math.sqrt(e1 * e2);
-      const r0 = denom > 1e-12 ? clamp(acf / denom, 0.01, 0.995) : 0.5;
-      timeHnrDb = 10 * Math.log10(r0 / (1 - r0));
-    }
-
-    // Spektrales Verhältnis zwischen Oberton-Spitzen und Zwischenrauschen (1500–4800 Hz)
-    const binHz = sampleRate / N;
-    const minBin = Math.max(4, Math.floor(1500 / binHz));
-    const maxBin = Math.min(this.halfWindow - 2, Math.ceil(4800 / binHz));
-    let harmEnergy = 1e-9;
-    let noiseEnergy = 1e-9;
-    const halfHarmBins = Math.max(1, Math.round(1.15));
-
-    for (let k = minBin; k <= maxBin; k += 1) {
-      const freq = k * binHz;
-      const harmonicOrder = Math.round(freq / f0);
-      const distHz = Math.abs(freq - harmonicOrder * f0);
-      const p = this.mag[k] * this.mag[k];
-      if (distHz <= halfHarmBins * binHz) {
-        harmEnergy += p;
-      } else {
-        noiseEnergy += p;
-      }
-    }
-
-    const hfHnrDb = 10 * Math.log10(harmEnergy / noiseEnergy);
-    return 0.65 * timeHnrDb + 0.35 * clamp(hfHnrDb + 6, -5, 28);
+    return { voiced: true, f0: chosenF0, clarity };
   }
 }
 
