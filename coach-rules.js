@@ -1,8 +1,14 @@
 /* Akustisches Regelwerk für Live-Coaching & Post-Take-Auswertung (100 % Deutsch) */
 
-import { centsBetween, hzToMidi, midiToHz } from './ultrastar-parser.js';
+import { computeCentsDiff, computeShiftedTargetMidi, hzToMidi } from './ultrastar-parser.js';
 
 export const MIN_DISPLAY_MS = 2500;
+export const HNR_BREATHY_MAX_DB = 4.2;
+export const BREATHY_MIN_DURATION_MS = 900;
+export const BREATHY_MIN_DBFS = -34;
+export const PHRASE_TAIL_MS = 350;
+export const PHRASE_DROP_MIN_DB = 8;
+export const PHRASE_DROP_MIN_CENTS = 25;
 
 export const COACH_TIPS = {
   strain_high: {
@@ -89,7 +95,12 @@ export class CoachEngine {
     this.activeTipSinceMs = null;
 
     this.rollingFrames = [];
-    this.phraseTracker = null;
+    this.breathyStartMs = null;
+    this.lastBreathyVoicedMs = null;
+
+    this.phraseFrames = [];
+    this.lastVoicedMs = null;
+    this.phraseEvaluatedForSilence = true;
     this.phraseDropUntilMs = -Infinity;
 
     // Treffer-Statistik für Auswertung
@@ -124,6 +135,7 @@ export class CoachEngine {
     // Für die Piano-Roll-Farbe je gesungenem Frame
     this.lastIntonationState = 'neutral';
     this.lastCents = 0;
+    this.lastTargetMidiShifted = null;
   }
 
   logIssueEvent(ruleId, nowMs) {
@@ -134,26 +146,64 @@ export class CoachEngine {
     }
   }
 
-  finalizePhraseTracker() {
-    if (!this.phraseTracker || this.phraseTracker.evaluated) return;
-    const t = this.phraseTracker;
-    t.evaluated = true;
-    if (t.isPhraseEnd && t.midCents.length >= 2) {
-      this.phraseTotal += 1;
-      if (!t.dropped) {
-        this.phraseStable += 1;
+  evaluateEndedPhrase(nowMs) {
+    if (this.phraseEvaluatedForSilence || this.lastVoicedMs === null) return;
+    const endMs = this.lastVoicedMs;
+    if (nowMs - endMs < 80) return;
+
+    this.phraseEvaluatedForSilence = true;
+    const startMs = this.phraseFrames.length ? this.phraseFrames[0].nowMs : endMs;
+    if (endMs - startMs >= 450 && this.phraseFrames.length >= 7) {
+      const body = this.phraseFrames.filter(
+        (f) => f.nowMs >= endMs - 1150 && f.nowMs <= endMs - PHRASE_TAIL_MS
+      );
+      const tail = this.phraseFrames.filter(
+        (f) => f.nowMs > endMs - PHRASE_TAIL_MS && f.nowMs <= endMs
+      );
+
+      if (body.length >= 4 && tail.length >= 3) {
+        const tailFinal = tail.slice(Math.floor(tail.length / 2));
+        const bodyDb = median(body.map((f) => f.dbfs));
+        const tailEndDb = median(tailFinal.map((f) => f.dbfs));
+        const dbDrop = bodyDb - tailEndDb;
+
+        const bodyCents = body.map((f) => f.cents).filter((c) => c !== null);
+        const tailCents = tailFinal.map((f) => f.cents).filter((c) => c !== null);
+
+        let pitchDropCents = 0;
+        if (bodyCents.length >= 3 && tailCents.length >= 2) {
+          pitchDropCents = median(bodyCents) - median(tailCents);
+        } else {
+          pitchDropCents =
+            (median(body.map((f) => f.midi)) - median(tailFinal.map((f) => f.midi))) * 100;
+        }
+
+        const dropped =
+          dbDrop > PHRASE_DROP_MIN_DB &&
+          pitchDropCents > PHRASE_DROP_MIN_CENTS &&
+          pitchDropCents <= 250;
+
+        this.phraseTotal += 1;
+        if (!dropped) {
+          this.phraseStable += 1;
+        } else {
+          this.phraseDropUntilMs = nowMs + 1600;
+          this.logIssueEvent('phrase_drop', nowMs);
+        }
       }
     }
+
+    this.phraseFrames = [];
   }
 
   update({
     nowMs = Date.now(),
     status = 'waiting',
-    songTime = 0,
     dspFrame = null,
     targetNote = null,
     octaveShift = 0,
-    voiceProfile = null
+    voiceProfile = null,
+    mode = 'notes'
   }) {
     if (status === 'waiting' || status === 'idle') {
       const changed = this.activeTip.id !== COACH_TIPS.waiting.id;
@@ -161,37 +211,48 @@ export class CoachEngine {
       this.activeTipSinceMs = null;
       this.lastIntonationState = 'neutral';
       this.lastCents = 0;
+      this.lastTargetMidiShifted = null;
       return {
         ...this.activeTip,
         changed,
         cents: 0,
-        intonationState: 'neutral'
+        intonationState: 'neutral',
+        targetMidiShifted: null
       };
     }
 
     if (status === 'paused' || status === 'finished') {
       if (status === 'finished') {
-        this.finalizePhraseTracker();
+        this.evaluateEndedPhrase(nowMs + 120);
       }
       return {
         ...this.activeTip,
         changed: false,
         cents: this.lastCents,
-        intonationState: this.lastIntonationState
+        intonationState: this.lastIntonationState,
+        targetMidiShifted: this.lastTargetMidiShifted
       };
     }
 
-    const profile = voiceProfile || { passaggioMidi: 58, passaggioHz: midiToHz(58) };
+    const profile = voiceProfile || { passaggioMidi: 58 };
     const passaggioMidi = Number.isFinite(profile.passaggioMidi) ? profile.passaggioMidi : 58;
 
     const voiced = Boolean(dspFrame && dspFrame.voiced && dspFrame.f0 > 0);
+    const sungMidi = voiced
+      ? Number.isFinite(dspFrame.midi) && dspFrame.midi > 0
+        ? dspFrame.midi
+        : hzToMidi(dspFrame.f0)
+      : 0;
+
     let cents = 0;
-    let hasScoredTarget = Boolean(targetNote && targetNote.type !== 'freestyle');
+    let targetMidiShifted = null;
+    const hasScoredTarget = Boolean(mode === 'notes' && targetNote && targetNote.type !== 'freestyle');
 
     if (voiced && hasScoredTarget) {
-      const targetHz = midiToHz(targetNote.midi + octaveShift);
-      cents = centsBetween(dspFrame.f0, targetHz);
+      targetMidiShifted = computeShiftedTargetMidi(targetNote.midi, octaveShift);
+      cents = computeCentsDiff(sungMidi, targetNote.midi, octaveShift);
       this.lastCents = cents;
+      this.lastTargetMidiShifted = targetMidiShifted;
 
       this.scoredSamples += 1;
       const absCents = Math.abs(cents);
@@ -205,84 +266,94 @@ export class CoachEngine {
         this.missSamples += 1;
         this.lastIntonationState = 'miss';
       }
-    } else if (voiced) {
-      this.lastIntonationState = 'neutral';
-      this.lastCents = 0;
+    } else if (voiced && mode === 'lyrics') {
+      // Melodie- & Text-Modus: Einrasten auf den nächsten sauberen Halbton
+      const nearestMidi = Math.round(sungMidi);
+      targetMidiShifted = nearestMidi;
+      cents = (sungMidi - nearestMidi) * 100;
+      this.lastCents = cents;
+      this.lastTargetMidiShifted = nearestMidi;
+
+      this.scoredSamples += 1;
+      const absCents = Math.abs(cents);
+      if (absCents <= 22) {
+        this.hitSamples += 1;
+        this.lastIntonationState = 'hit';
+      } else if (absCents <= 38) {
+        this.closeSamples += 1;
+        this.lastIntonationState = 'close';
+      } else {
+        this.missSamples += 1;
+        this.lastIntonationState = 'miss';
+      }
     } else {
       this.lastIntonationState = 'neutral';
       this.lastCents = 0;
+      this.lastTargetMidiShifted = null;
     }
 
-    // Phrasen-Tracker für Phrasen-Enden und lange Noten (>= 0.6 s)
-    if (targetNote && targetNote.type !== 'freestyle' && (targetNote.isPhraseEnd || targetNote.durationSec >= 0.6)) {
-      if (!this.phraseTracker || this.phraseTracker.noteIndex !== targetNote.index) {
-        this.finalizePhraseTracker();
-        this.phraseTracker = {
-          noteIndex: targetNote.index,
-          isPhraseEnd: Boolean(targetNote.isPhraseEnd),
-          durationSec: targetNote.durationSec,
-          midCents: [],
-          midDb: [],
-          tailCents: [],
-          tailDb: [],
-          dropped: false,
-          evaluated: false
-        };
+    // Phrasen-Enden: Werte sammeln während Stimme aktiv, Auswertung ausschließlich bei Verstummen
+    if (voiced) {
+      this.lastVoicedMs = nowMs;
+      this.phraseEvaluatedForSilence = false;
+      this.phraseFrames.push({
+        nowMs,
+        dbfs: dspFrame.dbfs,
+        cents: hasScoredTarget ? cents : null,
+        midi: sungMidi
+      });
+      const phraseCutoff = nowMs - 1400;
+      while (this.phraseFrames.length && this.phraseFrames[0].nowMs < phraseCutoff) {
+        this.phraseFrames.shift();
       }
+    } else {
+      this.evaluateEndedPhrase(nowMs);
+    }
 
-      const progress = (songTime - targetNote.startSec) / Math.max(0.1, targetNote.durationSec);
-      const t = this.phraseTracker;
-      if (progress >= 0.15 && progress <= 0.65 && voiced) {
-        t.midCents.push(cents);
-        t.midDb.push(dspFrame.dbfs);
-      } else if (progress > 0.65 && progress <= 1.05) {
-        if (voiced) {
-          t.tailCents.push(cents);
-          t.tailDb.push(dspFrame.dbfs);
-          if (t.midCents.length >= 3 && t.tailCents.length >= 3) {
-            const pitchDrop = median(t.midCents) - median(t.tailCents);
-            const dbDrop = median(t.midDb) - median(t.tailDb);
-            if (pitchDrop > 25 || dbDrop > 9) {
-              t.dropped = true;
-              this.phraseDropUntilMs = nowMs + 1400;
-              this.logIssueEvent('phrase_drop', nowMs);
-            }
-          }
-        } else if (
-          progress >= 0.72 &&
-          progress <= 0.94 &&
-          t.durationSec >= 0.35 &&
-          t.midDb.length >= 3 &&
-          dspFrame &&
-          dspFrame.dbfs < median(t.midDb) - 10
-        ) {
-          t.dropped = true;
-          this.phraseDropUntilMs = nowMs + 1400;
-          this.logIssueEvent('phrase_drop', nowMs);
+    // Tolerante Hauchigkeits-Erkennung für Smartphone-Mikrofone (>= 900 ms durchgehend + klares Signal)
+    let isSustainedBreathy = false;
+    if (voiced) {
+      const clearVoice = (dspFrame.confidence ?? 1) >= 0.8 && dspFrame.dbfs >= BREATHY_MIN_DBFS;
+      const extremelyLowHnr =
+        Number.isFinite(dspFrame.hnr) && dspFrame.hnr > -5 && dspFrame.hnr < HNR_BREATHY_MAX_DB;
+
+      if (clearVoice && extremelyLowHnr) {
+        if (this.breathyStartMs === null) {
+          this.breathyStartMs = nowMs;
         }
+        this.lastBreathyVoicedMs = nowMs;
+        isSustainedBreathy = nowMs - this.breathyStartMs >= BREATHY_MIN_DURATION_MS;
+      } else {
+        this.breathyStartMs = null;
+        this.lastBreathyVoicedMs = null;
       }
-    } else if (this.phraseTracker && (!targetNote || targetNote.index !== this.phraseTracker.noteIndex)) {
-      this.finalizePhraseTracker();
-      this.phraseTracker = null;
+    } else if (this.breathyStartMs !== null && this.lastBreathyVoicedMs !== null) {
+      if (nowMs - this.lastBreathyVoicedMs > 80) {
+        this.breathyStartMs = null;
+        this.lastBreathyVoicedMs = null;
+      }
     }
 
-    // Rollendes Zeitfenster (~260 ms) für robuste Regel-Auswertung ohne Zappeln
+    // Rollendes Zeitfenster (~280 ms) für robuste Regel-Auswertung ohne Zappeln
     if (voiced) {
       this.voicedSamples += 1;
-      const sungMidi = hzToMidi(dspFrame.f0);
       const isStrain =
         dspFrame.strainRisk >= 0.6 ||
         (sungMidi >= passaggioMidi - 1 && dspFrame.register === 'Brust' && dspFrame.dbfs > -19);
-      const isBreathy = dspFrame.hnr > 0 && dspFrame.hnr < 7.5 && dspFrame.dbfs > -42;
 
       if (isStrain) this.strainVoicedSamples += 1;
-      if (isBreathy) this.breathyVoicedSamples += 1;
+      if (isSustainedBreathy) this.breathyVoicedSamples += 1;
+
+      const bodySamples = this.phraseFrames.filter((f) => f.nowMs <= nowMs - 300);
+      const refBodyDb =
+        bodySamples.length >= 3 ? median(bodySamples.map((f) => f.dbfs)) : dspFrame.dbfs;
+      const isFadingOut = refBodyDb - dspFrame.dbfs >= 6;
 
       this.rollingFrames.push({
         nowMs,
-        cents: hasScoredTarget ? cents : null,
+        cents: hasScoredTarget && !isFadingOut ? cents : null,
         isStrain,
-        isBreathy
+        isBreathy: isSustainedBreathy
       });
     }
 
@@ -291,7 +362,6 @@ export class CoachEngine {
       this.rollingFrames.shift();
     }
 
-    // Ausreichende Evidenz prüfen (mind. ~220 ms bzw. >= 6 Frames im rollenden Fenster)
     const spanMs =
       this.rollingFrames.length >= 2
         ? this.rollingFrames[this.rollingFrames.length - 1].nowMs - this.rollingFrames[0].nowMs
@@ -313,7 +383,7 @@ export class CoachEngine {
         this.logIssueEvent('breathy', nowMs);
       } else if (nowMs <= this.phraseDropUntilMs) {
         candidate = COACH_TIPS.phrase_drop;
-      } else if (validCents.length >= 6) {
+      } else if (hasScoredTarget && validCents.length >= 6) {
         const medCents = median(validCents);
         if (medCents < -25 && medCents > -220) {
           candidate = COACH_TIPS.pitch_flat;
@@ -352,12 +422,14 @@ export class CoachEngine {
       ...this.activeTip,
       changed,
       cents: this.lastCents,
-      intonationState: this.lastIntonationState
+      intonationState: this.lastIntonationState,
+      targetMidiShifted: this.lastTargetMidiShifted
     };
   }
 
   getSummary() {
-    this.finalizePhraseTracker();
+    const finalCheckMs = this.lastVoicedMs !== null ? this.lastVoicedMs + 120 : Date.now();
+    this.evaluateEndedPhrase(finalCheckMs);
 
     const intonationPct =
       this.scoredSamples > 0

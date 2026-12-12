@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="description" content="Offline-fähiger Echtzeit-Gesangstrainer auf Basis von UltraStar-Songdateien mit Tonhöhen-Erkennung, Register-Analyse und Live-Coaching.">
+  <meta name="description" content="Offline-fähiger Echtzeit-Gesangstrainer für UltraStar-Songs und LRCLIB-Songtexte mit Tonhöhen-Erkennung, Register-Analyse und Live-Coaching.">
   <title>StimmCoach – Persönlicher Gesangstrainer</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
@@ -30,13 +30,14 @@
         </p>
       </section>
 
-      <!-- Song-Info & Zeilen-Sprung -->
+      <!-- Song-Info, Modus & Zeilen-Sprung -->
       <div class="song-strip">
         <div class="song-strip-meta">
           <strong id="active-song-title" class="song-strip-title">Lade Song…</strong>
           <span id="active-song-artist" class="song-strip-artist"></span>
         </div>
         <div class="song-strip-actions">
+          <span id="mode-badge" class="mode-badge">Noten</span>
           <button id="btn-instrumental-toggle" class="chip-btn" type="button" hidden aria-pressed="true">
             Instrumental: An
           </button>
@@ -46,15 +47,21 @@
         </div>
       </div>
 
-      <!-- Mitte: Piano-Roll & Live-Telemetrie -->
+      <!-- Mitte: Piano-Roll / Notenskala & Live-Telemetrie -->
       <section class="stage-area" aria-label="Tonhöhen-Anzeige">
         <div class="piano-roll-wrap">
           <canvas id="piano-roll-canvas"></canvas>
 
           <div class="telemetry-overlay" aria-hidden="true">
             <div class="telemetry-chip">
-              <span id="live-note-badge" class="telemetry-value">–</span>
-              <span id="live-cents-badge" class="telemetry-sub">0 ct</span>
+              <div class="telemetry-note-row">
+                <span id="live-note-badge" class="telemetry-value">–</span>
+                <span id="live-cents-badge" class="telemetry-sub">0 ct</span>
+              </div>
+              <div class="cent-meter-track">
+                <div class="cent-meter-center"></div>
+                <div id="cent-meter-dot" class="cent-meter-dot"></div>
+              </div>
             </div>
             <div class="telemetry-chip telemetry-right">
               <span id="live-register-badge" class="register-badge" data-register="none">Stimme: –</span>
@@ -77,13 +84,20 @@
 
       <!-- Unteres Drittel: Daumen-Zone für Einhandbedienung -->
       <section class="thumb-dock" aria-label="Trainings-Steuerung">
-        <div class="octave-row">
-          <div class="segmented" role="group" aria-label="Oktav-Umschalter">
+        <div id="octave-controls-row" class="octave-row">
+          <div class="segmented segmented-4" role="group" aria-label="Oktav-Umschalter">
+            <button type="button" class="seg-btn active" data-octave="auto">Auto</button>
             <button type="button" class="seg-btn" data-octave="-12">-1 Okt</button>
-            <button type="button" class="seg-btn active" data-octave="0">Original</button>
+            <button type="button" class="seg-btn" data-octave="0">Original</button>
             <button type="button" class="seg-btn" data-octave="12">+1 Okt</button>
           </div>
-          <span id="octave-hint" class="octave-hint">Passende Tonlage</span>
+          <span id="octave-hint" class="octave-hint">Auto-Anpassung</span>
+        </div>
+
+        <div id="lyrics-timing-row" class="lyrics-timing-row" hidden>
+          <button id="btn-nudge-back" class="chip-btn" type="button">−0,5 s</button>
+          <span id="lyrics-timing-label" class="timing-label">Melodie &amp; Text · 0:00</span>
+          <button id="btn-nudge-forward" class="chip-btn" type="button">+0,5 s</button>
         </div>
 
         <div class="transport-row">
@@ -100,7 +114,7 @@
       </section>
     </main>
 
-    <!-- TAB 2: SONG-BIBLIOTHEK & 1-TAP-USDB-IMPORT -->
+    <!-- TAB 2: SONG-BIBLIOTHEK & DIREKTE LRCLIB-SUCHE -->
     <section id="view-library" class="view" hidden aria-label="Song-Bibliothek">
       <header class="view-header">
         <div>
@@ -108,35 +122,44 @@
           <p id="library-count-text" class="view-subtitle">Offline gespeichert in deinem Gerät</p>
         </div>
         <div class="header-actions">
-          <button id="btn-search-usdbeu" class="chip-btn" type="button" title="Alternativ auf usdb.eu suchen">
-            usdb.eu
+          <button id="btn-open-ultrastar-import" class="chip-btn" type="button">
+            UltraStar .txt
           </button>
-          <button id="btn-restore-demos" class="chip-btn" type="button">Demos laden</button>
+          <button id="btn-restore-demos" class="chip-btn" type="button">Demos</button>
         </div>
       </header>
 
-      <div id="song-list" class="scroll-list" role="list"></div>
+      <div class="scroll-list library-scroll">
+        <!-- Direkte LRCLIB-Trefferliste -->
+        <section id="lrclib-results-section" class="lrclib-results-section" hidden aria-label="LRCLIB Suchergebnisse">
+          <div class="lrclib-head">
+            <span id="lrclib-results-status" class="card-label">LRCLIB-Treffer</span>
+            <button id="btn-close-lrclib-results" class="chip-btn" type="button">Schließen</button>
+          </div>
+          <div id="lrclib-results-list" class="lrclib-results-list"></div>
+        </section>
 
-      <!-- Daumen-Zone: Suche, USDB & 1-Tap-Import -->
+        <div id="saved-songs-heading" class="section-mini-label" hidden>Gespeicherte Songs</div>
+        <div id="song-list" class="song-list-inner" role="list"></div>
+      </div>
+
+      <!-- Daumen-Zone: Direkte In-App-Suche via LRCLIB + sekundärer UltraStar-Import -->
       <div class="thumb-dock library-dock">
-        <div class="search-row">
+        <form id="lrclib-search-form" class="search-row">
           <input
-            id="usdb-search-input"
+            id="lrclib-search-input"
             class="text-input"
             type="search"
-            placeholder="Song oder Künstler…"
+            placeholder="Song oder Künstler auf LRCLIB suchen…"
             autocomplete="off"
           >
-          <button id="btn-search-usdb" class="btn-secondary" type="button">
-            Auf USDB suchen
+          <button id="btn-search-lrclib" class="btn-primary search-submit" type="submit">
+            Suchen
           </button>
-        </div>
-        <div class="import-row">
-          <button id="btn-paste-clipboard" class="btn-primary import-main" type="button">
-            Aus Zwischenablage einfügen
-          </button>
-          <button id="btn-pick-file" class="btn-secondary import-side" type="button">
-            .txt-Datei wählen
+        </form>
+        <div class="import-secondary-row">
+          <button id="btn-import-ultrastar-dock" class="btn-secondary full-width compact-btn" type="button">
+            UltraStar .txt importieren
           </button>
         </div>
       </div>
@@ -338,16 +361,24 @@
     </div>
   </div>
 
-  <!-- MODAL 4: MANUELLES EINFÜGEN (FALLBACK FÜR ZWISCHENABLAGE) -->
-  <div id="paste-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="paste-title">
+  <!-- MODAL 4: SEKUNDÄRER ULTRASTAR-.TXT-IMPORT -->
+  <div id="ultrastar-import-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="paste-title">
     <div class="modal-sheet">
       <div class="modal-top">
-        <h2 id="paste-title" class="modal-title">UltraStar-Text einfügen</h2>
-        <button id="btn-paste-close" class="chip-btn" type="button">Abbrechen</button>
+        <h2 id="paste-title" class="modal-title">UltraStar .txt importieren</h2>
+        <button id="btn-paste-close" class="chip-btn" type="button">Schließen</button>
       </div>
       <p class="modal-desc">
-        Füge hier den kopierten Text einer UltraStar-.txt-Datei (z. B. von USDB) ein. Der Song wird dauerhaft offline gespeichert.
+        Importiere eine UltraStar-.txt-Datei oder füge den Notentext direkt ein. Der Song wird dauerhaft offline gespeichert.
       </p>
+      <div class="import-quick-row">
+        <button id="btn-paste-clipboard" class="btn-secondary" type="button">
+          Aus Zwischenablage
+        </button>
+        <button id="btn-pick-file" class="btn-secondary" type="button">
+          .txt-Datei wählen
+        </button>
+      </div>
       <textarea
         id="paste-textarea"
         class="paste-textarea"

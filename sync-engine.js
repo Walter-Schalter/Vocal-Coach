@@ -16,6 +16,7 @@ function median(arr) {
 export class SyncEngine {
   constructor(parsedSong, options = {}) {
     this.song = parsedSong;
+    this.mode = parsedSong?.mode === 'lyrics' ? 'lyrics' : 'notes';
     this.octaveShift = options.octaveShift || 0;
     this.onSyncEvent = typeof options.onSyncEvent === 'function' ? options.onSyncEvent : null;
 
@@ -38,6 +39,7 @@ export class SyncEngine {
     this.sungEvents = [];
     this.activeNote = null;
     this.silenceSec = 0;
+    this.lyricsVoiceOnsetSec = 0;
     this.lastEventTime = -Infinity;
     this.lastJumpFrameTime = -Infinity;
 
@@ -61,6 +63,7 @@ export class SyncEngine {
     this.sungEvents = [];
     this.activeNote = null;
     this.silenceSec = 0;
+    this.lyricsVoiceOnsetSec = 0;
     this.mismatchStreak = 0;
     this.pendingRemoteTime = null;
     this.lastEvaluatedEventId = 0;
@@ -83,6 +86,16 @@ export class SyncEngine {
     }
   }
 
+  nudgeTime(deltaSec) {
+    const maxSec = Math.max(0, this.song?.durationSec || 0);
+    this.songTime = clamp(this.songTime + deltaSec, 0, maxSec);
+    this.emit('manual-jump', {
+      lineIndex: this.getCurrentLineIndex(),
+      songTime: this.songTime,
+      confidence: 1
+    });
+  }
+
   jumpToLine(lineIndex) {
     if (!this.song.lines.length) return;
     const clampedIdx = clamp(lineIndex, 0, this.song.lines.length - 1);
@@ -92,6 +105,7 @@ export class SyncEngine {
     this.sungEvents = [];
     this.activeNote = null;
     this.silenceSec = 0;
+    this.lyricsVoiceOnsetSec = 0;
     this.mismatchStreak = 0;
     this.pendingRemoteTime = null;
     this.lastJumpFrameTime = this.lastEventTime;
@@ -128,6 +142,36 @@ export class SyncEngine {
           ? hzToMidi(frame.f0)
           : 0;
     const isVoiced = Boolean(frame.voiced) && midi > 0 && (frame.confidence ?? 1) >= 0.75;
+
+    // Melodie- & Text-Modus (LRCLIB-Songs ohne Notendaten)
+    if (this.mode === 'lyrics') {
+      if (this.status === 'waiting') {
+        if (isVoiced) {
+          this.lyricsVoiceOnsetSec += dtSec;
+          if (this.lyricsVoiceOnsetSec >= 0.28) {
+            this.status = 'tracking';
+            const anchorLine = this.song.lines[this.anchorLineIndex];
+            this.songTime = Math.max(0, (anchorLine ? anchorLine.startSec : 0) + 0.1);
+            this.confidence = 1;
+            this.emit('locked', {
+              lineIndex: this.anchorLineIndex,
+              songTime: this.songTime,
+              confidence: 1
+            });
+          }
+        } else {
+          this.lyricsVoiceOnsetSec = Math.max(0, this.lyricsVoiceOnsetSec - dtSec * 0.5);
+        }
+        return this.getState();
+      }
+
+      this.songTime += Math.max(0, dtSec) * this.tempoScale;
+      if (this.songTime >= this.song.durationSec + 1.5) {
+        this.status = 'finished';
+        this.emit('finished', { songTime: this.songTime });
+      }
+      return this.getState();
+    }
 
     let newCompletedOrStarted = false;
 
@@ -233,10 +277,20 @@ export class SyncEngine {
           this.confidence = best.score;
           this.lastJumpFrameTime = nowSec;
           this.mismatchStreak = 0;
+
+          const matchedSungMidis = windowNotes.map((n) => n.midi);
+          const matchedTargetMidis = [];
+          for (let i = 0; i < windowNotes.length; i += 1) {
+            const target = this.scoredNotes[best.startNoteIndex + i];
+            if (target) matchedTargetMidis.push(target.midi);
+          }
+
           this.emit('locked', {
             lineIndex: best.lineIndex,
             songTime: this.songTime,
-            confidence: best.score
+            confidence: best.score,
+            matchedSungMidis,
+            matchedTargetMidis
           });
         }
       }

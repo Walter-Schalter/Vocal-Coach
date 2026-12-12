@@ -1,4 +1,4 @@
-/* StimmCoach Haupt-Controller – UI, Canvas-Piano-Roll, AudioWorklet, Aufnahme & Import */
+/* StimmCoach Haupt-Controller – UI, Dual-Mode Piano-Roll, AudioWorklet, LRCLIB & UltraStar */
 
 import {
   deleteSong,
@@ -17,15 +17,19 @@ import {
   updateSongOctave
 } from './db.js';
 import {
+  computeCentsDiff,
   computeRecommendedOctaveShift,
+  computeShiftedTargetMidi,
   getBuiltInDemoSongs,
   hzToMidi,
   midiToHz,
   midiToNoteName,
-  parseUltraStar
+  parseUltraStar,
+  pickOptimalOctaveShift
 } from './ultrastar-parser.js';
+import { parseLrcLyrics, searchLrclib } from './lrc-parser.js';
 import { SyncEngine } from './sync-engine.js';
-import { CoachEngine } from './coach-rules.js';
+import { BREATHY_MIN_DBFS, CoachEngine, HNR_BREATHY_MAX_DB } from './coach-rules.js';
 
 const DEFAULT_PROFILE = {
   id: 'default',
@@ -74,10 +78,15 @@ const state = {
   songs: [],
   currentSongRecord: null,
   parsedSong: null,
+  songMode: 'notes', // 'notes' | 'lyrics'
   voiceProfile: { ...DEFAULT_PROFILE },
+
   octaveShift: 0,
   octaveRecommended: 0,
   octaveReason: '',
+  octaveAutoMode: true,
+  octaveAutoLockedForTake: false,
+  entryOctavePairs: [],
 
   syncEngine: null,
   coachEngine: new CoachEngine(),
@@ -115,6 +124,7 @@ const state = {
 
   // Canvas & Animation
   cameraMidiCenter: 60,
+  smoothedDisplayMidi: 0,
   pitchTrail: [],
   noteFeedback: new Map(), // noteIndex -> 'hit' | 'close' | 'miss'
   lastRenderMs: performance.now(),
@@ -133,6 +143,13 @@ const state = {
     step2: null,
     step3: null
   },
+
+  // LRCLIB In-App-Suche
+  lrclibResults: [],
+  lrclibSearched: false,
+  lrclibLoading: false,
+  lrclibError: '',
+  lrclibAbortController: null,
 
   // Audio-Zuordnung für Song-Bibliothek
   pendingAudioSongId: null,
@@ -155,12 +172,14 @@ const els = {
   wakeLockIndicator: document.getElementById('wakelock-indicator'),
   activeSongTitle: document.getElementById('active-song-title'),
   activeSongArtist: document.getElementById('active-song-artist'),
+  modeBadge: document.getElementById('mode-badge'),
   btnInstrumentalToggle: document.getElementById('btn-instrumental-toggle'),
   btnOpenLines: document.getElementById('btn-open-lines'),
 
   canvas: document.getElementById('piano-roll-canvas'),
   liveNoteBadge: document.getElementById('live-note-badge'),
   liveCentsBadge: document.getElementById('live-cents-badge'),
+  centMeterDot: document.getElementById('cent-meter-dot'),
   liveRegisterBadge: document.getElementById('live-register-badge'),
   liveBreathBadge: document.getElementById('live-breath-badge'),
   waitingOverlay: document.getElementById('waiting-overlay'),
@@ -169,19 +188,34 @@ const els = {
   lyricCurrent: document.getElementById('lyric-current'),
   lyricNext: document.getElementById('lyric-next'),
 
+  octaveControlsRow: document.getElementById('octave-controls-row'),
   octaveBtns: [...document.querySelectorAll('.seg-btn[data-octave]')],
   octaveHint: document.getElementById('octave-hint'),
+  lyricsTimingRow: document.getElementById('lyrics-timing-row'),
+  lyricsTimingLabel: document.getElementById('lyrics-timing-label'),
+  btnNudgeBack: document.getElementById('btn-nudge-back'),
+  btnNudgeForward: document.getElementById('btn-nudge-forward'),
+
   btnResetSession: document.getElementById('btn-reset-session'),
   btnStartPause: document.getElementById('btn-start-pause'),
   btnFinishSession: document.getElementById('btn-finish-session'),
 
-  // Library
+  // Library & LRCLIB
   libraryCountText: document.getElementById('library-count-text'),
+  btnOpenUltrastarImport: document.getElementById('btn-open-ultrastar-import'),
+  btnImportUltrastarDock: document.getElementById('btn-import-ultrastar-dock'),
   btnRestoreDemos: document.getElementById('btn-restore-demos'),
+  lrclibResultsSection: document.getElementById('lrclib-results-section'),
+  lrclibResultsStatus: document.getElementById('lrclib-results-status'),
+  lrclibResultsList: document.getElementById('lrclib-results-list'),
+  btnCloseLrclibResults: document.getElementById('btn-close-lrclib-results'),
+  savedSongsHeading: document.getElementById('saved-songs-heading'),
   songList: document.getElementById('song-list'),
-  usdbSearchInput: document.getElementById('usdb-search-input'),
-  btnSearchUsdb: document.getElementById('btn-search-usdb'),
-  btnSearchUsdbEu: document.getElementById('btn-search-usdbeu'),
+
+  lrclibSearchForm: document.getElementById('lrclib-search-form'),
+  lrclibSearchInput: document.getElementById('lrclib-search-input'),
+  btnSearchLrclib: document.getElementById('btn-search-lrclib'),
+
   btnPasteClipboard: document.getElementById('btn-paste-clipboard'),
   btnPickFile: document.getElementById('btn-pick-file'),
   fileTxtInput: document.getElementById('file-txt-input'),
@@ -232,8 +266,8 @@ const els = {
   btnLinesClose: document.getElementById('btn-lines-close'),
   linesJumpList: document.getElementById('lines-jump-list'),
 
-  // Paste Modal
-  pasteModal: document.getElementById('paste-modal'),
+  // Secondary UltraStar Import Modal
+  ultrastarImportModal: document.getElementById('ultrastar-import-modal'),
   btnPasteClose: document.getElementById('btn-paste-close'),
   pasteTextarea: document.getElementById('paste-textarea'),
   btnPasteSave: document.getElementById('btn-paste-save'),
@@ -344,6 +378,15 @@ async function ensureAudioPipeline() {
     throw new Error('Dieser Browser unterstützt keine Mikrofon-Aufnahme.');
   }
 
+  // Mobile-AudioContext zwingend im Click-Handler VOR getUserMedia() entsperren
+  if (!state.audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    state.audioCtx = new AudioCtx();
+  }
+  if (state.audioCtx.state === 'suspended') {
+    await state.audioCtx.resume();
+  }
+
   if (!state.micStream) {
     state.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -354,10 +397,6 @@ async function ensureAudioPipeline() {
     });
   }
 
-  if (!state.audioCtx) {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    state.audioCtx = new AudioCtx();
-  }
   if (state.audioCtx.state === 'suspended') {
     await state.audioCtx.resume();
   }
@@ -390,7 +429,7 @@ function pushCalibrationToWorklet(profile) {
     chestSpectralRatio: profile.chestSpectralRatio ?? 4.0,
     passaggioSpectralRatio: profile.passaggioSpectralRatio ?? -1.0,
     headSpectralRatio: profile.headSpectralRatio ?? -6.0,
-    noiseFloorDb: -45.0
+    noiseFloorDb: -42.0
   });
 }
 
@@ -433,7 +472,7 @@ function pauseRecording() {
     try {
       state.mediaRecorder.pause();
     } catch {
-      // Manche Mobilbrowser unterstützen pause() nicht -> ignorieren
+      // Ignorieren
     }
   }
 }
@@ -475,6 +514,30 @@ function stopRecording() {
   });
 }
 
+// --- AUTO-OCTAVE ENTRY LOCK ---
+function applyTakeAutoOctaveShift(shift) {
+  state.octaveShift = shift;
+  state.octaveAutoLockedForTake = true;
+  if (state.syncEngine) {
+    state.syncEngine.setOctaveShift(shift);
+  }
+  // Bisherige Vorab-Färbungen vor dem Einstiegs-Lock bereinigen
+  state.noteFeedback.clear();
+
+  if (state.parsedSong && state.syncEngine) {
+    const t = state.syncEngine.getState().songTime;
+    const nearNotes = state.parsedSong.notes.filter(
+      (n) => n.endSec >= t - 1.5 && n.startSec <= t + 4.0 && n.type !== 'freestyle'
+    );
+    if (nearNotes.length) {
+      const shiftedMidis = nearNotes.map((n) => computeShiftedTargetMidi(n.midi, shift));
+      state.cameraMidiCenter = (Math.min(...shiftedMidis) + Math.max(...shiftedMidis)) / 2;
+    }
+  }
+
+  updateOctaveButtonsUI();
+}
+
 // --- DSP FRAME HANDLER ---
 function handleDspFrame(rawFrame) {
   if (!rawFrame) return;
@@ -508,7 +571,31 @@ function handleDspFrame(rawFrame) {
     );
 
     const activeNote =
-      syncState.activeNoteIndex >= 0 ? state.parsedSong.notes[syncState.activeNoteIndex] : null;
+      state.songMode === 'notes' && syncState.activeNoteIndex >= 0
+        ? state.parsedSong.notes[syncState.activeNoteIndex]
+        : null;
+
+    // Fallback für Auto-Anpassung, falls manuell in eine Zeile gesprungen wurde
+    if (
+      state.songMode === 'notes' &&
+      state.octaveAutoMode &&
+      !state.octaveAutoLockedForTake &&
+      syncState.status === 'tracking' &&
+      frame.voiced &&
+      frame.midi > 0 &&
+      activeNote &&
+      activeNote.type !== 'freestyle'
+    ) {
+      state.entryOctavePairs.push({ sungMidi: frame.midi, targetMidi: activeNote.midi });
+      if (state.entryOctavePairs.length >= 6) {
+        const { shift } = pickOptimalOctaveShift(
+          state.entryOctavePairs.map((p) => p.sungMidi),
+          state.entryOctavePairs.map((p) => p.targetMidi),
+          [-12, 0, 12]
+        );
+        applyTakeAutoOctaveShift(shift);
+      }
+    }
 
     const coachResult = state.coachEngine.update({
       nowMs: nowPerf,
@@ -517,31 +604,50 @@ function handleDspFrame(rawFrame) {
       dspFrame: frame,
       targetNote: activeNote,
       octaveShift: state.octaveShift,
-      voiceProfile: state.voiceProfile
+      voiceProfile: state.voiceProfile,
+      mode: state.songMode
     });
 
-    // Live-Spur und Noten-Bewertung für die Piano-Roll speichern
-    if (syncState.status === 'tracking' && frame.voiced && frame.midi > 0) {
-      let pointColorState = coachResult.intonationState;
-      if (!activeNote || activeNote.type === 'freestyle') {
-        pointColorState = frame.register === 'Kopf' ? 'head' : 'neutral';
-      }
-      state.pitchTrail.push({
-        songTime: syncState.songTime,
-        midi: frame.midi,
-        state: pointColorState
-      });
-      if (state.pitchTrail.length > 360) {
-        state.pitchTrail.shift();
-      }
+    // Live-Spur als geglättete Kurve mit sauberer Unterbrechung bei Stimmpausen
+    if (syncState.status === 'tracking') {
+      if (frame.voiced && frame.midi > 0) {
+        const prevMidi = state.smoothedDisplayMidi;
+        const displayMidi =
+          prevMidi > 0 && Math.abs(frame.midi - prevMidi) < 3.5
+            ? prevMidi * 0.55 + frame.midi * 0.45
+            : frame.midi;
+        state.smoothedDisplayMidi = displayMidi;
 
-      if (activeNote && activeNote.type !== 'freestyle') {
-        const prevQuality = state.noteFeedback.get(activeNote.index);
-        const curQuality = coachResult.intonationState;
-        if (!prevQuality || (curQuality === 'hit' && prevQuality !== 'hit')) {
-          state.noteFeedback.set(activeNote.index, curQuality);
+        let pointColorState = coachResult.intonationState;
+        if (state.songMode === 'notes' && (!activeNote || activeNote.type === 'freestyle')) {
+          pointColorState = frame.register === 'Kopf' ? 'head' : 'neutral';
+        }
+        state.pitchTrail.push({
+          songTime: syncState.songTime,
+          midi: displayMidi,
+          state: pointColorState
+        });
+
+        if (state.songMode === 'notes' && activeNote && activeNote.type !== 'freestyle') {
+          const prevQuality = state.noteFeedback.get(activeNote.index);
+          const curQuality = coachResult.intonationState;
+          if (!prevQuality || (curQuality === 'hit' && prevQuality !== 'hit')) {
+            state.noteFeedback.set(activeNote.index, curQuality);
+          }
+        }
+      } else {
+        state.smoothedDisplayMidi = 0;
+        const lastPt = state.pitchTrail[state.pitchTrail.length - 1];
+        if (lastPt && !lastPt.break) {
+          state.pitchTrail.push({ break: true });
         }
       }
+
+      if (state.pitchTrail.length > 420) {
+        state.pitchTrail.shift();
+      }
+    } else if (!frame.voiced) {
+      state.smoothedDisplayMidi = 0;
     }
 
     syncBackingAudioDuringTracking(syncState);
@@ -570,6 +676,21 @@ function syncBackingAudioDuringTracking(syncState) {
 function handleSyncEvent(event) {
   if (!event) return;
   if (event.type === 'locked') {
+    if (
+      state.songMode === 'notes' &&
+      state.octaveAutoMode &&
+      !state.octaveAutoLockedForTake &&
+      event.matchedSungMidis?.length &&
+      event.matchedTargetMidis?.length
+    ) {
+      const { shift } = pickOptimalOctaveShift(
+        event.matchedSungMidis,
+        event.matchedTargetMidis,
+        [-12, 0, 12]
+      );
+      applyTakeAutoOctaveShift(shift);
+    }
+
     showToast(`Stelle erkannt: Zeile ${event.lineIndex + 1}`);
     if (state.hasBackingAudio && state.instrumentalEnabled) {
       state.backingAudio.currentTime = Math.max(0, event.songTime);
@@ -579,12 +700,14 @@ function handleSyncEvent(event) {
     els.syncStatusPill.textContent = 'Zurückgespult';
     els.syncStatusPill.className = 'status-pill status-rewind';
     state.pitchTrail = [];
+    state.smoothedDisplayMidi = 0;
     showToast(`Zurückgesprungen zu Zeile ${event.lineIndex + 1}`);
     if (state.hasBackingAudio && state.instrumentalEnabled) {
       state.backingAudio.currentTime = Math.max(0, event.songTime);
     }
   } else if (event.type === 'jump' || event.type === 'manual-jump') {
     state.pitchTrail = [];
+    state.smoothedDisplayMidi = 0;
     if (state.hasBackingAudio && state.instrumentalEnabled) {
       state.backingAudio.currentTime = Math.max(0, event.songTime);
     }
@@ -596,19 +719,20 @@ function handleSyncEvent(event) {
 
 // --- UI UPDATES ---
 function updateTrainingTelemetryUI(frame, coachResult, syncState) {
-  // Coach-Banner ruhig aktualisieren
   els.coachBanner.dataset.severity = coachResult.severity || 'neutral';
   if (els.coachTipText.textContent !== coachResult.text) {
     els.coachTipText.textContent = coachResult.text;
   }
 
-  // Sync Status Pill & Waiting Overlay
   if (syncState.status === 'waiting') {
     els.syncStatusPill.textContent = 'Wartet auf Einsatz';
     els.syncStatusPill.className = 'status-pill status-waiting';
     els.waitingOverlay.hidden = false;
   } else if (syncState.status === 'tracking') {
-    els.syncStatusPill.textContent = `Aktiv (${Math.round(syncState.tempoScale * 100)} % Tempo)`;
+    els.syncStatusPill.textContent =
+      state.songMode === 'lyrics'
+        ? 'Aktiv (Melodie & Text)'
+        : `Aktiv (${Math.round(syncState.tempoScale * 100)} % Tempo)`;
     els.syncStatusPill.className = 'status-pill status-tracking';
     els.waitingOverlay.hidden = true;
   } else if (syncState.status === 'paused') {
@@ -621,19 +745,31 @@ function updateTrainingTelemetryUI(frame, coachResult, syncState) {
     els.waitingOverlay.hidden = true;
   }
 
-  // Live Note & Cents
+  if (state.songMode === 'lyrics') {
+    els.lyricsTimingLabel.textContent = `Melodie & Text · ${formatTimeSec(syncState.songTime)}`;
+  }
+
+  // Live Note & Cent-Meter
   if (frame.voiced && frame.f0 > 0) {
     els.liveNoteBadge.textContent = midiToNoteName(frame.midi);
     const roundedCents = Math.round(coachResult.cents || 0);
     const sign = roundedCents > 0 ? '+' : '';
     els.liveCentsBadge.textContent = `${sign}${roundedCents} ct`;
 
+    const clampedCents = Math.max(-100, Math.min(100, roundedCents));
+    els.centMeterDot.style.left = `${50 + clampedCents * 0.45}%`;
+    els.centMeterDot.style.backgroundColor = getColorForState(coachResult.intonationState);
+
     const reg = frame.register || 'Brust';
     els.liveRegisterBadge.dataset.register = reg;
     els.liveRegisterBadge.textContent =
       reg === 'Brust' ? 'Bruststimme' : reg === 'Kopf' ? 'Kopfstimme' : 'Mix';
 
-    if (frame.hnr > 0 && frame.hnr < 7.5) {
+    if (
+      frame.hnr > -5 &&
+      frame.hnr < HNR_BREATHY_MAX_DB &&
+      frame.dbfs >= BREATHY_MIN_DBFS
+    ) {
       els.liveBreathBadge.textContent = 'Klang: hauchig';
     } else if (frame.strainRisk >= 0.6) {
       els.liveBreathBadge.textContent = 'Klang: gepresst';
@@ -643,6 +779,8 @@ function updateTrainingTelemetryUI(frame, coachResult, syncState) {
   } else {
     els.liveNoteBadge.textContent = '–';
     els.liveCentsBadge.textContent = `${Math.round(frame.dbfs || -80)} dB`;
+    els.centMeterDot.style.left = '50%';
+    els.centMeterDot.style.backgroundColor = '#737373';
     els.liveRegisterBadge.dataset.register = 'none';
     els.liveRegisterBadge.textContent = 'Stimme: –';
     els.liveBreathBadge.textContent = 'Klang: ruhig';
@@ -665,22 +803,25 @@ function updateLyricsDisplay() {
   const curLine = lines[lineIdx];
   const nextLine = lines[lineIdx + 1] || null;
 
-  // Silben-Highlighting sicher über DOM-Nodes aufbauen
-  els.lyricCurrent.textContent = '';
-  for (const noteIdx of curLine.noteIndices) {
-    const note = state.parsedSong.notes[noteIdx];
-    const span = document.createElement('span');
-    span.textContent = note.rawText;
-    if (syncState.songTime >= note.startSec && syncState.songTime <= note.endSec) {
-      span.className = 'lyric-syllable-active';
-    } else if (syncState.songTime > note.endSec) {
-      span.className = 'lyric-syllable-done';
-    }
-    els.lyricCurrent.appendChild(span);
-  }
-
-  if (!els.lyricCurrent.textContent.trim()) {
+  if (state.songMode === 'lyrics' || !curLine.noteIndices || !curLine.noteIndices.length) {
     els.lyricCurrent.textContent = curLine.text;
+  } else {
+    // Silben-Highlighting sicher über DOM-Nodes aufbauen
+    els.lyricCurrent.textContent = '';
+    for (const noteIdx of curLine.noteIndices) {
+      const note = state.parsedSong.notes[noteIdx];
+      const span = document.createElement('span');
+      span.textContent = note.rawText;
+      if (syncState.songTime >= note.startSec && syncState.songTime <= note.endSec) {
+        span.className = 'lyric-syllable-active';
+      } else if (syncState.songTime > note.endSec) {
+        span.className = 'lyric-syllable-done';
+      }
+      els.lyricCurrent.appendChild(span);
+    }
+    if (!els.lyricCurrent.textContent.trim()) {
+      els.lyricCurrent.textContent = curLine.text;
+    }
   }
 
   els.lyricNext.textContent = nextLine ? `Danach: ${nextLine.text}` : 'Ende des Songs';
@@ -705,19 +846,22 @@ function updateTransportButtons() {
 
 function updateOctaveButtonsUI() {
   for (const btn of els.octaveBtns) {
-    const val = Number.parseInt(btn.dataset.octave, 10);
-    btn.classList.toggle('active', val === state.octaveShift);
+    const raw = btn.dataset.octave;
+    const isActive = state.octaveAutoMode
+      ? raw === 'auto'
+      : raw !== 'auto' && Number.parseInt(raw, 10) === state.octaveShift;
+    btn.classList.toggle('active', isActive);
   }
-  if (state.octaveShift === 0) {
-    els.octaveHint.textContent =
-      state.octaveRecommended !== 0
-        ? `Empfohlen: ${state.octaveRecommended > 0 ? '+1' : '-1'} Okt`
-        : 'Original-Tonlage';
+
+  const shiftLabel =
+    state.octaveShift === 0 ? 'Original' : state.octaveShift > 0 ? '+1 Okt' : '-1 Okt';
+
+  if (state.octaveAutoMode) {
+    els.octaveHint.textContent = state.octaveAutoLockedForTake
+      ? `Auto aktiv (${shiftLabel})`
+      : `Auto (${shiftLabel})`;
   } else {
-    els.octaveHint.textContent =
-      state.octaveShift === state.octaveRecommended
-        ? `Auto-Anpassung (${state.octaveShift > 0 ? '+1' : '-1'} Okt)`
-        : `Manuell (${state.octaveShift > 0 ? '+1' : '-1'} Okt)`;
+    els.octaveHint.textContent = `Manuell (${shiftLabel})`;
   }
 }
 
@@ -728,28 +872,46 @@ async function selectSongById(songId, { switchToTraining = false } = {}) {
 
   let parsed;
   try {
-    parsed = parseUltraStar(record.rawText);
+    if (record.mode === 'lyrics' || record.source === 'lrclib') {
+      parsed = parseLrcLyrics(record.syncedLyrics || '', record.plainLyrics || '', {
+        title: record.title,
+        artist: record.artist,
+        album: record.album,
+        durationSec: record.durationSec,
+        lrclibId: record.lrclibId
+      });
+    } else {
+      parsed = parseUltraStar(record.rawText);
+    }
   } catch (err) {
     showToast(err.message || 'Song konnte nicht gelesen werden.');
     return;
   }
 
-  // Aktuelle Session sauber beenden, falls ein anderer Song gewählt wird
   if (state.micMode === 'training') {
     await resetTrainingSession();
   }
 
   state.currentSongRecord = record;
   state.parsedSong = parsed;
+  state.songMode = parsed.mode === 'lyrics' ? 'lyrics' : 'notes';
   setLs('vc_last_song_id', record.id);
 
-  const rec = computeRecommendedOctaveShift(parsed, state.voiceProfile);
-  state.octaveRecommended = rec.shift;
-  state.octaveReason = rec.reason;
-  state.octaveShift =
-    record.octaveOverride !== null && record.octaveOverride !== undefined
-      ? record.octaveOverride
-      : rec.shift;
+  state.octaveAutoLockedForTake = false;
+  state.entryOctavePairs = [];
+
+  if (state.songMode === 'notes') {
+    const rec = computeRecommendedOctaveShift(parsed, state.voiceProfile);
+    state.octaveRecommended = rec.shift;
+    state.octaveReason = rec.reason;
+    state.octaveAutoMode =
+      record.octaveOverride === null || record.octaveOverride === undefined;
+    state.octaveShift = state.octaveAutoMode ? rec.shift : record.octaveOverride;
+  } else {
+    state.octaveRecommended = 0;
+    state.octaveAutoMode = false;
+    state.octaveShift = 0;
+  }
 
   state.syncEngine = new SyncEngine(parsed, {
     octaveShift: state.octaveShift,
@@ -757,13 +919,18 @@ async function selectSongById(songId, { switchToTraining = false } = {}) {
   });
   state.coachEngine.reset();
   state.pitchTrail = [];
+  state.smoothedDisplayMidi = 0;
   state.noteFeedback.clear();
 
-  // Kamera auf ersten Notenbereich zentrieren
-  const firstMid = parsed.lines[0]
-    ? (parsed.lines[0].minMidi + parsed.lines[0].maxMidi) / 2
-    : parsed.medianMidi;
-  state.cameraMidiCenter = firstMid + state.octaveShift;
+  // Kamera auf ersten Notenbereich (bzw. Stimmmitte im Text-Modus) zentrieren
+  if (state.songMode === 'notes') {
+    const firstMid = parsed.lines[0]
+      ? (parsed.lines[0].minMidi + parsed.lines[0].maxMidi) / 2
+      : parsed.medianMidi;
+    state.cameraMidiCenter = computeShiftedTargetMidi(firstMid, state.octaveShift);
+  } else {
+    state.cameraMidiCenter = state.voiceProfile?.passaggioMidi || 58;
+  }
 
   // Optionales Instrumental aus IndexedDB laden
   if (state.backingUrl) {
@@ -786,11 +953,20 @@ async function selectSongById(songId, { switchToTraining = false } = {}) {
     ? 'Instrumental: An'
     : 'Instrumental: Aus';
 
+  // Dual-Mode UI umschalten
+  const isLyricsMode = state.songMode === 'lyrics';
+  els.modeBadge.textContent = isLyricsMode ? 'Melodie & Text' : 'Noten';
+  els.modeBadge.classList.toggle('is-lyrics', isLyricsMode);
+  els.octaveControlsRow.hidden = isLyricsMode;
+  els.lyricsTimingRow.hidden = !isLyricsMode;
+  els.lyricsTimingLabel.textContent = 'Melodie & Text · 0:00';
+
   els.activeSongTitle.textContent = parsed.meta.title;
   els.activeSongArtist.textContent = parsed.meta.artist;
   els.coachBanner.dataset.severity = 'neutral';
-  els.coachTipText.textContent =
-    'Tippe unten auf „Start“ und singe einfach los – ich erkenne deine Stelle automatisch.';
+  els.coachTipText.textContent = isLyricsMode
+    ? 'Melodie- & Text-Modus: Singe frei mit – die Notenskala rastet auf deinen sauberen Ton ein.'
+    : 'Tippe unten auf „Start“ und singe einfach los – ich erkenne deine Stelle automatisch.';
   els.syncStatusPill.textContent = 'Bereit';
   els.syncStatusPill.className = 'status-pill';
   els.waitingOverlay.hidden = true;
@@ -824,7 +1000,17 @@ async function handleStartPauseClick() {
 
     state.coachEngine.reset();
     state.pitchTrail = [];
+    state.smoothedDisplayMidi = 0;
     state.noteFeedback.clear();
+    state.octaveAutoLockedForTake = false;
+    state.entryOctavePairs = [];
+
+    if (state.songMode === 'notes' && state.octaveAutoMode) {
+      state.octaveShift = state.octaveRecommended;
+      state.syncEngine.setOctaveShift(state.octaveShift);
+      updateOctaveButtonsUI();
+    }
+
     state.syncEngine.startWaiting(state.syncEngine.anchorLineIndex || 0);
     state.micMode = 'training';
     startRecording();
@@ -834,7 +1020,8 @@ async function handleStartPauseClick() {
     const tip = state.coachEngine.update({
       nowMs: performance.now(),
       status: 'waiting',
-      voiceProfile: state.voiceProfile
+      voiceProfile: state.voiceProfile,
+      mode: state.songMode
     });
     updateTrainingTelemetryUI(state.latestDsp, tip, state.syncEngine.getState());
   } else if (currentStatus === 'waiting' || currentStatus === 'tracking') {
@@ -871,7 +1058,16 @@ async function resetTrainingSession() {
   }
   state.coachEngine.reset();
   state.pitchTrail = [];
+  state.smoothedDisplayMidi = 0;
   state.noteFeedback.clear();
+  state.octaveAutoLockedForTake = false;
+  state.entryOctavePairs = [];
+
+  if (state.songMode === 'notes' && state.octaveAutoMode) {
+    state.octaveShift = state.octaveRecommended;
+    if (state.syncEngine) state.syncEngine.setOctaveShift(state.octaveShift);
+    updateOctaveButtonsUI();
+  }
 
   await stopRecording();
   if (!state.backingAudio.paused) {
@@ -882,15 +1078,22 @@ async function resetTrainingSession() {
 
   els.coachBanner.dataset.severity = 'neutral';
   els.coachTipText.textContent =
-    'Tippe unten auf „Start“ und singe einfach los – ich erkenne deine Stelle automatisch.';
+    state.songMode === 'lyrics'
+      ? 'Melodie- & Text-Modus: Singe frei mit – die Notenskala rastet auf deinen sauberen Ton ein.'
+      : 'Tippe unten auf „Start“ und singe einfach los – ich erkenne deine Stelle automatisch.';
   els.syncStatusPill.textContent = 'Bereit';
   els.syncStatusPill.className = 'status-pill';
   els.waitingOverlay.hidden = true;
   els.liveNoteBadge.textContent = '–';
   els.liveCentsBadge.textContent = '0 ct';
+  els.centMeterDot.style.left = '50%';
+  els.centMeterDot.style.backgroundColor = '#737373';
   els.liveRegisterBadge.dataset.register = 'none';
   els.liveRegisterBadge.textContent = 'Stimme: –';
   els.liveBreathBadge.textContent = 'Klang: –';
+  if (state.songMode === 'lyrics') {
+    els.lyricsTimingLabel.textContent = 'Melodie & Text · 0:00';
+  }
 
   updateLyricsDisplay();
   updateTransportButtons();
@@ -949,7 +1152,6 @@ function openSummaryModal(summary, highscoreResult, audioBlob) {
     typeof highscoreResult.bestScore === 'number' ? `${highscoreResult.bestScore} %` : '–';
   els.sumHighscoreBadge.hidden = !highscoreResult.isNewHighscore;
 
-  // Trockene Mikrofon-Aufnahme bereitstellen
   if (state.takePlaybackUrl) {
     URL.revokeObjectURL(state.takePlaybackUrl);
     state.takePlaybackUrl = null;
@@ -965,7 +1167,6 @@ function openSummaryModal(summary, highscoreResult, audioBlob) {
     els.takePlaybackEmpty.hidden = false;
   }
 
-  // Top-3-Verbesserungstipps rendern
   els.sumTipsList.textContent = '';
   for (const item of summary.topTips) {
     const card = document.createElement('div');
@@ -990,7 +1191,7 @@ function openSummaryModal(summary, highscoreResult, audioBlob) {
   els.sumModal.hidden = false;
 }
 
-// --- PIANO-ROLL CANVAS RENDERER ---
+// --- PIANO-ROLL & NOTENSKALA CANVAS RENDERER ---
 function setupCanvasObserver() {
   const resizeCanvas = () => {
     const rect = els.canvas.getBoundingClientRect();
@@ -1035,6 +1236,78 @@ function drawRoundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+function drawSmoothPitchCurve(ctx, songTime, secBehind, playheadX, pxPerSec, midiToY) {
+  if (state.pitchTrail.length < 2) return;
+
+  let currentSegment = [];
+  const flushSegment = () => {
+    if (currentSegment.length < 2) {
+      currentSegment = [];
+      return;
+    }
+
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let i = 1; i < currentSegment.length; i += 1) {
+      const pPrev = currentSegment[i - 1];
+      const pCurr = currentSegment[i];
+      const pNext = currentSegment[i + 1];
+
+      const x0 = playheadX + (pPrev.songTime - songTime) * pxPerSec;
+      const y0 = midiToY(pPrev.midi);
+      const x1 = playheadX + (pCurr.songTime - songTime) * pxPerSec;
+      const y1 = midiToY(pCurr.midi);
+
+      ctx.strokeStyle = getColorForState(pCurr.state);
+      ctx.beginPath();
+      if (i === 1) {
+        ctx.moveTo(x0, y0);
+      } else {
+        const pPrev2 = currentSegment[i - 2];
+        const xm0 = (playheadX + (pPrev2.songTime - songTime) * pxPerSec + x0) * 0.5;
+        const ym0 = (midiToY(pPrev2.midi) + y0) * 0.5;
+        ctx.moveTo(xm0, ym0);
+      }
+
+      if (pNext) {
+        const x2 = playheadX + (pNext.songTime - songTime) * pxPerSec;
+        const y2 = midiToY(pNext.midi);
+        ctx.quadraticCurveTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        ctx.quadraticCurveTo(x1, y1, (x1 + x2) * 0.5, (y1 + y2) * 0.5);
+      } else {
+        ctx.quadraticCurveTo(x0, y0, x1, y1);
+      }
+      ctx.stroke();
+    }
+
+    currentSegment = [];
+  };
+
+  for (const pt of state.pitchTrail) {
+    if (pt.break) {
+      flushSegment();
+      continue;
+    }
+    if (pt.songTime < songTime - secBehind - 0.3 || pt.songTime > songTime + 0.5) {
+      continue;
+    }
+    if (currentSegment.length > 0) {
+      const prev = currentSegment[currentSegment.length - 1];
+      if (
+        pt.songTime - prev.songTime > 0.12 ||
+        pt.songTime < prev.songTime ||
+        Math.abs(pt.midi - prev.midi) > 7
+      ) {
+        flushSegment();
+      }
+    }
+    currentSegment.push(pt);
+  }
+  flushSegment();
+}
+
 function renderPianoRoll(nowMs) {
   requestAnimationFrame(renderPianoRoll);
   if (state.activeTab !== 'training') return;
@@ -1059,27 +1332,31 @@ function renderPianoRoll(nowMs) {
     ? state.syncEngine.getState()
     : { status: 'idle', songTime: 0 };
   const songTime = syncState.songTime;
+  const dsp = state.latestDsp;
 
-  const playheadRatio = 0.28;
-  const secBehind = 1.5;
-  const secAhead = 4.0;
+  const playheadRatio = state.songMode === 'lyrics' ? 0.65 : 0.28;
+  const secBehind = state.songMode === 'lyrics' ? 3.6 : 1.5;
+  const secAhead = state.songMode === 'lyrics' ? 1.9 : 4.0;
   const totalSecSpan = secBehind + secAhead;
   const playheadX = width * playheadRatio;
   const pxPerSec = width / totalSecSpan;
 
-  // Ziel-Kamerazentrum aus sichtbaren Noten berechnen
+  // Ziel-Kamerazentrum aus sichtbaren Noten (Noten-Modus) oder Live-Stimme (Melodie- & Text-Modus)
   let targetCenterMidi = state.cameraMidiCenter;
-  if (song && song.notes.length) {
+  if (state.songMode === 'notes' && song && song.notes.length) {
     const visibleMidis = [];
     for (const n of song.notes) {
       if (n.endSec >= songTime - 1.5 && n.startSec <= songTime + 4.2 && n.type !== 'freestyle') {
-        visibleMidis.push(n.midi + state.octaveShift);
+        visibleMidis.push(computeShiftedTargetMidi(n.midi, state.octaveShift));
       }
     }
     if (visibleMidis.length) {
       targetCenterMidi = (Math.min(...visibleMidis) + Math.max(...visibleMidis)) / 2;
     }
+  } else if (state.songMode === 'lyrics' && dsp.voiced && dsp.midi > 0) {
+    targetCenterMidi = dsp.midi;
   }
+
   const dtFrame = Math.min(0.08, (nowMs - state.lastRenderMs) / 1000);
   state.lastRenderMs = nowMs;
   state.cameraMidiCenter += (targetCenterMidi - state.cameraMidiCenter) * Math.min(1, dtFrame * 6);
@@ -1103,10 +1380,13 @@ function renderPianoRoll(nowMs) {
     ctx.lineTo(width, y);
     ctx.stroke();
 
-    if (pc === 0 || pc === 5) {
-      ctx.fillStyle = '#404040';
-      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillText(midiToNoteName(m), 6, y - 3);
+    if (pc === 0 || pc === 5 || state.songMode === 'lyrics') {
+      const showLabel = pc === 0 || pc === 5 || (state.songMode === 'lyrics' && pc % 2 === 0);
+      if (showLabel) {
+        ctx.fillStyle = '#404040';
+        ctx.font = '600 10px -apple-system, BlinkMacSystemFont, sans-serif';
+        ctx.fillText(midiToNoteName(m), 6, y - 3);
+      }
     }
   }
 
@@ -1127,8 +1407,8 @@ function renderPianoRoll(nowMs) {
     ctx.restore();
   }
 
-  // 3. Ziel-Notenbalken
-  if (song && song.notes.length) {
+  // 3a. Ziel-Notenbalken im Noten-Modus (konsistent mit octaveShift)
+  if (state.songMode === 'notes' && song && song.notes.length) {
     const barHeight = Math.max(10, Math.min(20, pxPerSemitone * 0.78));
     ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
 
@@ -1138,7 +1418,8 @@ function renderPianoRoll(nowMs) {
 
       const x = playheadX + (note.startSec - songTime) * pxPerSec;
       const w = Math.max(8, note.durationSec * pxPerSec);
-      const y = midiToY(note.midi + state.octaveShift) - barHeight / 2;
+      const targetMidiShifted = computeShiftedTargetMidi(note.midi, state.octaveShift);
+      const y = midiToY(targetMidiShifted) - barHeight / 2;
 
       const feedback = state.noteFeedback.get(note.index);
       const isPassedOrActive = note.startSec <= songTime;
@@ -1187,6 +1468,33 @@ function renderPianoRoll(nowMs) {
     }
   }
 
+  // 3b. Eingerasteter Ziel-Halbton im Melodie- & Text-Modus (LRCLIB)
+  if (state.songMode === 'lyrics' && dsp.voiced && dsp.midi > 0) {
+    const nearestMidi = Math.round(dsp.midi);
+    const snapColor = getColorForState(state.coachEngine.lastIntonationState);
+    const laneY = midiToY(nearestMidi) - pxPerSemitone * 0.42;
+    const laneH = Math.max(12, pxPerSemitone * 0.84);
+
+    ctx.fillStyle =
+      state.coachEngine.lastIntonationState === 'hit'
+        ? 'rgba(16, 185, 129, 0.14)'
+        : state.coachEngine.lastIntonationState === 'close'
+          ? 'rgba(245, 158, 11, 0.14)'
+          : 'rgba(239, 68, 68, 0.12)';
+    ctx.fillRect(0, laneY, width, laneH);
+
+    ctx.strokeStyle = snapColor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, midiToY(nearestMidi));
+    ctx.lineTo(width, midiToY(nearestMidi));
+    ctx.stroke();
+
+    ctx.fillStyle = snapColor;
+    ctx.font = '700 11px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(`Zielton: ${midiToNoteName(nearestMidi)}`, 34, midiToY(nearestMidi) - 5);
+  }
+
   // 4. Playhead-Linie
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
   ctx.lineWidth = 1.5;
@@ -1195,34 +1503,13 @@ function renderPianoRoll(nowMs) {
   ctx.lineTo(playheadX, height);
   ctx.stroke();
 
-  // 5. Gesungene Pitch-Spur
-  if (state.pitchTrail.length > 1) {
-    ctx.lineWidth = 3;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (let i = 1; i < state.pitchTrail.length; i += 1) {
-      const p0 = state.pitchTrail[i - 1];
-      const p1 = state.pitchTrail[i];
-      if (p1.songTime - p0.songTime > 0.18 || p1.songTime < p0.songTime) continue;
-      if (p1.songTime < songTime - secBehind - 0.3 || p0.songTime > songTime + 0.5) continue;
-
-      const x0 = playheadX + (p0.songTime - songTime) * pxPerSec;
-      const y0 = midiToY(p0.midi);
-      const x1 = playheadX + (p1.songTime - songTime) * pxPerSec;
-      const y1 = midiToY(p1.midi);
-
-      ctx.strokeStyle = getColorForState(p1.state);
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-    }
-  }
+  // 5. Geglättete Pitch-Kurve (unterbrochen bei Stimmpausen)
+  drawSmoothPitchCurve(ctx, songTime, secBehind, playheadX, pxPerSec, midiToY);
 
   // 6. Aktueller Live-Pitch-Punkt auf dem Playhead (auch im Passiv-Start sichtbar!)
-  const dsp = state.latestDsp;
   if (dsp.voiced && dsp.midi > 0 && (state.micMode === 'training' || syncState.status === 'waiting')) {
-    const clampedMidi = Math.max(bottomMidi + 0.5, Math.min(topMidi - 0.5, dsp.midi));
+    const shownMidi = state.smoothedDisplayMidi > 0 ? state.smoothedDisplayMidi : dsp.midi;
+    const clampedMidi = Math.max(bottomMidi + 0.5, Math.min(topMidi - 0.5, shownMidi));
     const dotY = midiToY(clampedMidi);
     const activeColor =
       syncState.status === 'tracking'
@@ -1283,7 +1570,6 @@ async function startCalibrationStepCapture() {
     return;
   }
 
-  // Falls Training lief, sauber anhalten
   if (state.micMode === 'training') {
     await resetTrainingSession();
   }
@@ -1335,7 +1621,6 @@ function processCalibrationFrame(frame, nowPerf) {
   if (enoughSamples || timedOut) {
     completeCalibrationStep();
   } else if (elapsedTotal >= def.maxWaitMs && state.calSamples.length < 10) {
-    // Zu wenig Signal erkannt -> freundlich wiederholen lassen
     state.calRecording = false;
     state.micMode = 'idle';
     els.btnCalAction.textContent = 'Messung wiederholen';
@@ -1361,7 +1646,6 @@ async function completeCalibrationStep() {
     renderCalibrationStepUI();
     els.calStatusHint.textContent = `Tiefer Ton erfasst (${midiToNoteName(state.calResults.step1.lowMidi)}). Bereit für Schritt 2.`;
   } else if (state.calStepIndex === 1) {
-    // Übergangszone (Passaggio): Obertonabfall während des Aufwärtsgleitens suchen
     const sorted = [...samples].sort((a, b) => a.f0 - b.f0);
     const lowQuarterCount = Math.max(3, Math.floor(sorted.length * 0.25));
     const baseChestRatio = median(sorted.slice(0, lowQuarterCount).map((s) => s.spectralRatio));
@@ -1409,11 +1693,10 @@ async function finalizeCalibration() {
   const s2 = state.calResults.step2 || { passaggioMidi: 58, passaggioSpectralRatio: -1.0 };
   const s3 = state.calResults.step3 || { highMidi: 67, headSpectralRatio: -6.0 };
 
-  // Sinnvolle Sortierung sicherstellen
   const ordered = [s1.lowMidi, s2.passaggioMidi, s3.highMidi].sort((a, b) => a - b);
-  let lowMidi = Math.max(33, ordered[0]);
-  let highMidi = Math.min(88, Math.max(lowMidi + 6, ordered[2]));
-  let passaggioMidi = Math.max(lowMidi + 2, Math.min(highMidi - 2, ordered[1]));
+  const lowMidi = Math.max(33, ordered[0]);
+  const highMidi = Math.min(88, Math.max(lowMidi + 6, ordered[2]));
+  const passaggioMidi = Math.max(lowMidi + 2, Math.min(highMidi - 2, ordered[1]));
 
   const profile = await saveVoiceProfile({
     id: 'default',
@@ -1435,12 +1718,11 @@ async function finalizeCalibration() {
   setLs('vc_onboarding_skipped', '0');
   pushCalibrationToWorklet(profile);
 
-  // Aktuellen Song ggf. sofort optimal anpassen
-  if (state.parsedSong && state.currentSongRecord) {
+  if (state.songMode === 'notes' && state.parsedSong && state.currentSongRecord) {
     const rec = computeRecommendedOctaveShift(state.parsedSong, profile);
     state.octaveRecommended = rec.shift;
     state.octaveReason = rec.reason;
-    if (state.currentSongRecord.octaveOverride === null || state.currentSongRecord.octaveOverride === undefined) {
+    if (state.octaveAutoMode) {
       state.octaveShift = rec.shift;
       if (state.syncEngine) state.syncEngine.setOctaveShift(state.octaveShift);
     }
@@ -1465,7 +1747,167 @@ async function skipCalibration() {
   renderProfileView();
 }
 
-// --- LIBRARY & USDB IMPORT ---
+// --- LRCLIB IN-APP-SUCHE & LIBRARY ---
+async function handleLrclibSearch() {
+  const query = (els.lrclibSearchInput.value || '').trim();
+  if (!query) {
+    showToast('Bitte gib einen Songtitel oder Künstler ein.');
+    return;
+  }
+
+  if (state.lrclibAbortController) {
+    state.lrclibAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.lrclibAbortController = controller;
+
+  state.lrclibSearched = true;
+  state.lrclibLoading = true;
+  state.lrclibError = '';
+  renderLrclibResults();
+
+  try {
+    const items = await searchLrclib(query, { signal: controller.signal });
+    if (state.lrclibAbortController !== controller) return;
+    state.lrclibResults = items;
+    state.lrclibLoading = false;
+    renderLrclibResults();
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    state.lrclibLoading = false;
+    state.lrclibResults = [];
+    state.lrclibError =
+      navigator.onLine === false
+        ? 'Keine Internetverbindung – LRCLIB-Suche benötigt Netz. Gespeicherte Songs funktionieren offline.'
+        : err?.message || 'LRCLIB konnte nicht erreicht werden.';
+    renderLrclibResults();
+  }
+}
+
+async function saveLrclibResultAndOpen(item) {
+  let parsed;
+  try {
+    parsed = parseLrcLyrics(item.syncedLyrics, item.plainLyrics, {
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      durationSec: item.durationSec,
+      lrclibId: item.lrclibId
+    });
+  } catch (err) {
+    showToast(err.message || 'Songtext konnte nicht verarbeitet werden.');
+    return;
+  }
+
+  const id = `lrclib-${item.lrclibId}`;
+  const existing = await getSong(id);
+  const record = await saveSong({
+    id,
+    mode: 'lyrics',
+    source: 'lrclib',
+    lrclibId: item.lrclibId,
+    title: item.title,
+    artist: item.artist,
+    album: item.album || '',
+    genre: item.hasSynced ? 'Synchronisiert' : 'Songtext',
+    language: '',
+    bpm: 0,
+    gapMs: 0,
+    durationSec: parsed.durationSec,
+    hasSynced: item.hasSynced,
+    syncedLyrics: item.syncedLyrics || '',
+    plainLyrics: item.plainLyrics || '',
+    lineCount: parsed.lines.length,
+    noteCount: 0,
+    minMidi: 48,
+    maxMidi: 72,
+    medianMidi: 60,
+    isDemo: false,
+    octaveOverride: null,
+    bestScore: existing?.bestScore ?? null,
+    playCount: existing?.playCount ?? 0,
+    hasAudio: existing?.hasAudio ?? false,
+    audioName: existing?.audioName || '',
+    createdAt: existing?.createdAt || Date.now()
+  });
+
+  state.songs = await getAllSongs();
+  state.lrclibSearched = false;
+  state.lrclibResults = [];
+  els.lrclibSearchInput.value = '';
+  renderLrclibResults();
+  await selectSongById(record.id, { switchToTraining: true });
+  showToast(`Offline gespeichert: ${item.title}`);
+}
+
+function renderLrclibResults() {
+  if (!state.lrclibSearched) {
+    els.lrclibResultsSection.hidden = true;
+    els.savedSongsHeading.hidden = true;
+    return;
+  }
+
+  els.lrclibResultsSection.hidden = false;
+  els.savedSongsHeading.hidden = false;
+  els.lrclibResultsList.textContent = '';
+
+  if (state.lrclibLoading) {
+    els.lrclibResultsStatus.textContent = 'Suche auf LRCLIB…';
+    const hint = document.createElement('p');
+    hint.className = 'empty-hint';
+    hint.textContent = 'Einen Moment, Songtexte werden geladen…';
+    els.lrclibResultsList.appendChild(hint);
+    return;
+  }
+
+  if (state.lrclibError) {
+    els.lrclibResultsStatus.textContent = 'LRCLIB nicht erreichbar';
+    const errEl = document.createElement('p');
+    errEl.className = 'empty-hint';
+    errEl.textContent = state.lrclibError;
+    els.lrclibResultsList.appendChild(errEl);
+    return;
+  }
+
+  els.lrclibResultsStatus.textContent = `${state.lrclibResults.length} LRCLIB-Treffer`;
+
+  if (!state.lrclibResults.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-hint';
+    empty.textContent = 'Keine passenden Songtexte bei LRCLIB gefunden.';
+    els.lrclibResultsList.appendChild(empty);
+    return;
+  }
+
+  for (const item of state.lrclibResults) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lrclib-card';
+
+    const info = document.createElement('div');
+    info.className = 'lrclib-card-info';
+
+    const title = document.createElement('strong');
+    title.className = 'lrclib-card-title';
+    title.textContent = item.title;
+
+    const meta = document.createElement('span');
+    meta.className = 'lrclib-card-meta';
+    const durText = item.durationSec > 0 ? ` · ${formatTimeSec(item.durationSec)}` : '';
+    meta.textContent = `${item.artist}${durText}`;
+
+    info.append(title, meta);
+
+    const badge = document.createElement('span');
+    badge.className = item.hasSynced ? 'badge-synced' : 'badge-plain';
+    badge.textContent = item.hasSynced ? 'Synchronisiert' : 'Nur Text';
+
+    btn.append(info, badge);
+    btn.addEventListener('click', () => saveLrclibResultAndOpen(item));
+    els.lrclibResultsList.appendChild(btn);
+  }
+}
+
 async function importUltraStarText(rawText) {
   let parsed;
   try {
@@ -1484,6 +1926,8 @@ async function importUltraStarText(rawText) {
   const id = `song-${slug || 'import'}-${Date.now().toString(36)}`;
   const record = await saveSong({
     id,
+    mode: 'notes',
+    source: 'ultrastar',
     title: parsed.meta.title,
     artist: parsed.meta.artist,
     genre: parsed.meta.genre || '',
@@ -1507,13 +1951,14 @@ async function importUltraStarText(rawText) {
   });
 
   state.songs = await getAllSongs();
+  els.ultrastarImportModal.hidden = true;
   await selectSongById(record.id, { switchToTraining: true });
   showToast(`Gespeichert: ${parsed.meta.title}`);
   return true;
 }
 
 function renderLibraryList() {
-  const query = (els.usdbSearchInput.value || '').trim().toLowerCase();
+  const query = (els.lrclibSearchInput.value || '').trim().toLowerCase();
   const filtered = state.songs.filter((s) => {
     if (!query) return true;
     return (
@@ -1530,8 +1975,8 @@ function renderLibraryList() {
     const empty = document.createElement('p');
     empty.className = 'empty-hint';
     empty.textContent = query
-      ? 'Kein gespeicherter Song passt zu deiner Suche. Klicke unten auf „Auf USDB suchen“.'
-      : 'Noch keine Songs vorhanden. Importiere eine .txt-Datei oder lade die Demo-Songs.';
+      ? 'Kein gespeicherter Song passt zu deiner Eingabe. Tippe unten auf „Suchen“, um auf LRCLIB zu suchen.'
+      : 'Noch keine Songs vorhanden. Suche auf LRCLIB oder importiere eine UltraStar-.txt-Datei.';
     els.songList.appendChild(empty);
     return;
   }
@@ -1565,10 +2010,17 @@ function renderLibraryList() {
     const badges = document.createElement('div');
     badges.className = 'song-badges';
 
-    const rangeBadge = document.createElement('span');
-    rangeBadge.className = 'badge-tag';
-    rangeBadge.textContent = `${midiToNoteName(song.minMidi)} – ${midiToNoteName(song.maxMidi)}`;
-    badges.appendChild(rangeBadge);
+    if (song.mode === 'lyrics' || song.source === 'lrclib') {
+      const modeTag = document.createElement('span');
+      modeTag.className = song.hasSynced ? 'badge-synced' : 'badge-tag';
+      modeTag.textContent = song.hasSynced ? 'Synchronisiert' : 'Melodie & Text';
+      badges.appendChild(modeTag);
+    } else {
+      const rangeBadge = document.createElement('span');
+      rangeBadge.className = 'badge-tag';
+      rangeBadge.textContent = `${midiToNoteName(song.minMidi)} – ${midiToNoteName(song.maxMidi)}`;
+      badges.appendChild(rangeBadge);
+    }
 
     const durBadge = document.createElement('span');
     durBadge.className = 'badge-tag';
@@ -1680,7 +2132,6 @@ async function renderProfileView() {
   els.profilePassaggioNote.textContent = midiToNoteName(p.passaggioMidi);
   els.profileHighNote.textContent = midiToNoteName(p.highMidi);
 
-  // Positionierung der visuellen Umfangs-Leiste (MIDI 36..84)
   const minGrid = 36;
   const maxGrid = 84;
   const span = maxGrid - minGrid;
@@ -1787,6 +2238,11 @@ function switchTab(tabName) {
 }
 
 // --- EVENT WIRING ---
+function openUltrastarImportModal() {
+  els.pasteTextarea.value = '';
+  els.ultrastarImportModal.hidden = false;
+}
+
 function bindEvents() {
   els.navBtns.forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -1818,34 +2274,76 @@ function bindEvents() {
     els.linesModal.hidden = true;
   });
 
+  els.btnNudgeBack.addEventListener('click', () => {
+    if (state.syncEngine) {
+      state.syncEngine.nudgeTime(-0.5);
+      els.lyricsTimingLabel.textContent = `Melodie & Text · ${formatTimeSec(state.syncEngine.getState().songTime)}`;
+      updateLyricsDisplay();
+    }
+  });
+
+  els.btnNudgeForward.addEventListener('click', () => {
+    if (state.syncEngine) {
+      state.syncEngine.nudgeTime(0.5);
+      els.lyricsTimingLabel.textContent = `Melodie & Text · ${formatTimeSec(state.syncEngine.getState().songTime)}`;
+      updateLyricsDisplay();
+    }
+  });
+
   els.octaveBtns.forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const shift = Number.parseInt(btn.dataset.octave, 10);
-      state.octaveShift = shift;
-      if (state.syncEngine) state.syncEngine.setOctaveShift(shift);
-      if (state.currentSongRecord) {
-        await updateSongOctave(state.currentSongRecord.id, shift);
-        state.currentSongRecord.octaveOverride = shift;
+      const raw = btn.dataset.octave;
+      if (raw === 'auto') {
+        state.octaveAutoMode = true;
+        state.octaveAutoLockedForTake = false;
+        let shift = state.octaveRecommended;
+        if (state.entryOctavePairs.length >= 2) {
+          shift = pickOptimalOctaveShift(
+            state.entryOctavePairs.map((p) => p.sungMidi),
+            state.entryOctavePairs.map((p) => p.targetMidi),
+            [-12, 0, 12]
+          ).shift;
+          state.octaveAutoLockedForTake = true;
+        }
+        state.octaveShift = shift;
+        if (state.syncEngine) state.syncEngine.setOctaveShift(shift);
+        if (state.currentSongRecord) {
+          await updateSongOctave(state.currentSongRecord.id, null);
+          state.currentSongRecord.octaveOverride = null;
+        }
+      } else {
+        const shift = Number.parseInt(raw, 10);
+        state.octaveAutoMode = false;
+        state.octaveAutoLockedForTake = true;
+        state.octaveShift = shift;
+        if (state.syncEngine) state.syncEngine.setOctaveShift(shift);
+        if (state.currentSongRecord) {
+          await updateSongOctave(state.currentSongRecord.id, shift);
+          state.currentSongRecord.octaveOverride = shift;
+        }
       }
+      state.noteFeedback.clear();
       updateOctaveButtonsUI();
     });
   });
 
-  // Library & USDB
-  els.usdbSearchInput.addEventListener('input', renderLibraryList);
-
-  els.btnSearchUsdb.addEventListener('click', () => {
-    const q = (els.usdbSearchInput.value || '').trim();
-    const url = q
-      ? `https://usdb.animux.de/index.php?link=list&title=${encodeURIComponent(q)}`
-      : 'https://usdb.animux.de/';
-    window.open(url, '_blank', 'noopener,noreferrer');
+  // LRCLIB Suche & Library
+  els.lrclibSearchInput.addEventListener('input', renderLibraryList);
+  els.lrclibSearchForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleLrclibSearch();
+  });
+  els.btnCloseLrclibResults.addEventListener('click', () => {
+    state.lrclibSearched = false;
+    state.lrclibResults = [];
+    renderLrclibResults();
   });
 
-  els.btnSearchUsdbEu.addEventListener('click', () => {
-    const q = (els.usdbSearchInput.value || '').trim();
-    const url = q ? `https://usdb.eu/?s=${encodeURIComponent(q)}` : 'https://usdb.eu/';
-    window.open(url, '_blank', 'noopener,noreferrer');
+  // Sekundärer UltraStar-.txt-Import
+  els.btnOpenUltrastarImport.addEventListener('click', openUltrastarImportModal);
+  els.btnImportUltrastarDock.addEventListener('click', openUltrastarImportModal);
+  els.btnPasteClose.addEventListener('click', () => {
+    els.ultrastarImportModal.hidden = true;
   });
 
   els.btnPasteClipboard.addEventListener('click', async () => {
@@ -1856,27 +2354,20 @@ function bindEvents() {
           new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 600))
         ]);
         if (text && text.trim()) {
+          els.pasteTextarea.value = text;
           const ok = await importUltraStarText(text);
           if (ok) return;
         }
       } catch {
-        // Fallback öffnen
+        showToast('Bitte füge den UltraStar-Text unten manuell ein.');
       }
     }
-    els.pasteTextarea.value = '';
-    els.pasteModal.hidden = false;
-  });
-
-  els.btnPasteClose.addEventListener('click', () => {
-    els.pasteModal.hidden = true;
+    els.pasteTextarea.focus();
   });
 
   els.btnPasteSave.addEventListener('click', async () => {
     const text = els.pasteTextarea.value || '';
-    const ok = await importUltraStarText(text);
-    if (ok) {
-      els.pasteModal.hidden = true;
-    }
+    await importUltraStarText(text);
   });
 
   els.btnPickFile.addEventListener('click', () => {
@@ -1889,7 +2380,6 @@ function bindEvents() {
     if (!file) return;
     const buffer = await file.arrayBuffer();
     let text = new TextDecoder('utf-8').decode(buffer);
-    // Ältere deutsche USDB-Dateien nutzen oft Windows-1252 / ISO-8859-1 für Umlaute
     if (text.includes('\uFFFD')) {
       text = new TextDecoder('iso-8859-1').decode(buffer);
     }
@@ -1940,7 +2430,6 @@ function bindEvents() {
     handleStartPauseClick();
   });
 
-  // Wake Lock automatisch erneuern, falls die App in den Vordergrund zurückkehrt
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.micMode !== 'idle') {
       acquireWakeLock();
@@ -1974,7 +2463,6 @@ async function initApp() {
     await selectSongById(initialSong.id);
   }
 
-  // Beim allerersten Start ohne gespeichertes Stimmprofil 20-Sekunden-Kalibrierung öffnen
   const skipped = getLs('vc_onboarding_skipped') === '1';
   if (!storedProfile && !skipped) {
     openCalibrationModal();

@@ -26,6 +26,47 @@ export function centsBetween(hz, targetHz) {
   return 1200 * Math.log2(hz / targetHz);
 }
 
+export function computeShiftedTargetMidi(targetMidi, octaveShiftSemitones = 0) {
+  return targetMidi + (octaveShiftSemitones || 0);
+}
+
+export function computeCentsDiff(sungMidi, targetMidi, octaveShiftSemitones = 0) {
+  if (!Number.isFinite(sungMidi) || !Number.isFinite(targetMidi) || sungMidi <= 0) {
+    return 0;
+  }
+  const targetMidiShifted = computeShiftedTargetMidi(targetMidi, octaveShiftSemitones);
+  return (sungMidi - targetMidiShifted) * 100;
+}
+
+export function pickOptimalOctaveShift(sungMidis, targetMidis, candidates = [-12, 0, 12]) {
+  if (!sungMidis || !targetMidis || !sungMidis.length || sungMidis.length !== targetMidis.length) {
+    return { shift: 0, residualCents: 0 };
+  }
+  const diffs = [];
+  for (let i = 0; i < sungMidis.length; i += 1) {
+    if (Number.isFinite(sungMidis[i]) && sungMidis[i] > 0 && Number.isFinite(targetMidis[i])) {
+      diffs.push(sungMidis[i] - targetMidis[i]);
+    }
+  }
+  if (!diffs.length) {
+    return { shift: 0, residualCents: 0 };
+  }
+  const medDiff = computeMedian(diffs);
+  let bestShift = 0;
+  let bestAbsCents = Infinity;
+  let bestResidualCents = 0;
+  for (const shift of candidates) {
+    const residualCents = (medDiff - shift) * 100;
+    const absCents = Math.abs(residualCents);
+    if (absCents < bestAbsCents - 0.01 || (Math.abs(absCents - bestAbsCents) <= 0.01 && shift === 0)) {
+      bestAbsCents = absCents;
+      bestShift = shift;
+      bestResidualCents = residualCents;
+    }
+  }
+  return { shift: bestShift, residualCents: bestResidualCents };
+}
+
 function parseLocaleFloat(value, fallback = 0) {
   if (value === undefined || value === null) return fallback;
   const normalized = String(value).trim().replace(',', '.');
@@ -292,6 +333,7 @@ export function parseUltraStar(rawText) {
   const durationSec = notes[notes.length - 1].endSec;
 
   return {
+    mode: 'notes',
     meta,
     notes,
     lines,

@@ -60,6 +60,8 @@ function txComplete(tx) {
 function buildSongRecord(entry, parsed) {
   return {
     id: entry.id,
+    mode: parsed.mode || 'notes',
+    source: entry.isDemo ? 'demo' : 'ultrastar',
     title: parsed.meta.title,
     artist: parsed.meta.artist,
     genre: parsed.meta.genre || '',
