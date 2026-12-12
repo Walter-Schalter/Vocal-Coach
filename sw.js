@@ -1,7 +1,7 @@
 /* StimmCoach Service Worker – strikt isoliert auf Scope './' und Präfix 'vocal-coach-cache-' */
 
 const CACHE_PREFIX = 'vocal-coach-cache-';
-const CACHE_NAME = 'vocal-coach-cache-v5';
+const CACHE_NAME = 'vocal-coach-cache-v6';
 
 const PRECACHE_URLS = [
   './',
@@ -9,6 +9,7 @@ const PRECACHE_URLS = [
   './styles.css',
   './db.js',
   './dsp-worklet.js',
+  './spotify-sync.js',
   './ai-coach.js',
   './app.js',
   './manifest.json',

@@ -1,7 +1,7 @@
 /* IndexedDB-Wrapper für StimmCoach – strikt isolierte Datenbank 'vocal-coach-db' */
 
 const DB_NAME = 'vocal-coach-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise = null;
 
@@ -13,10 +13,19 @@ export function openDB() {
 
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
+      const upgradeTx = event.target.transaction;
 
+      let songStore;
       if (!db.objectStoreNames.contains('songs')) {
-        db.createObjectStore('songs', { keyPath: 'id' });
+        songStore = db.createObjectStore('songs', { keyPath: 'id' });
+      } else {
+        songStore = upgradeTx.objectStore('songs');
       }
+
+      if (!songStore.indexNames.contains('bySpotifyId')) {
+        songStore.createIndex('bySpotifyId', 'spotifyId', { unique: false });
+      }
+
       if (!db.objectStoreNames.contains('audioBlobs')) {
         db.createObjectStore('audioBlobs', { keyPath: 'songId' });
       }
@@ -57,6 +66,181 @@ function txComplete(tx) {
   });
 }
 
+// ─── Reine Helpers für playlist.json-Pakete (auch in Node.js testbar) ─────────
+
+export function normalizeNotesArray(rawNotes) {
+  if (!Array.isArray(rawNotes)) return [];
+  const valid = [];
+
+  for (const item of rawNotes) {
+    if (!Array.isArray(item) || item.length < 3) continue;
+    const startSec = Number(item[0]);
+    const endSec = Number(item[1]);
+    const midi = Number(item[2]);
+    if (
+      !Number.isFinite(startSec) ||
+      !Number.isFinite(endSec) ||
+      !Number.isFinite(midi) ||
+      startSec < 0 ||
+      endSec <= startSec ||
+      midi < 24 ||
+      midi > 108
+    ) {
+      continue;
+    }
+    valid.push([
+      Number(startSec.toFixed(3)),
+      Number(endSec.toFixed(3)),
+      Math.round(midi)
+    ]);
+  }
+
+  valid.sort((a, b) => a[0] - b[0]);
+  return valid;
+}
+
+export function formatSecondsToLrcTag(sec) {
+  const safe = Math.max(0, Number(sec) || 0);
+  const mins = Math.floor(safe / 60);
+  const secs = safe - mins * 60;
+  const wholeSecs = Math.floor(secs);
+  const hundredths = Math.round((secs - wholeSecs) * 100);
+  const adjSecs = hundredths === 100 ? wholeSecs + 1 : wholeSecs;
+  const adjHundredths = hundredths === 100 ? 0 : hundredths;
+  return `[${String(mins).padStart(2, '0')}:${String(adjSecs).padStart(2, '0')}.${String(adjHundredths).padStart(2, '0')}]`;
+}
+
+function normalizePlaylistLyrics(entry) {
+  let syncedLyrics = '';
+  let plainLyrics = '';
+
+  const rawSynced = typeof entry.syncedLyrics === 'string'
+    ? entry.syncedLyrics
+    : typeof entry.lrc === 'string'
+      ? entry.lrc
+      : '';
+  const rawPlain = typeof entry.plainLyrics === 'string' ? entry.plainLyrics : '';
+
+  if (rawSynced.trim()) {
+    syncedLyrics = rawSynced.trim();
+  }
+  if (rawPlain.trim()) {
+    plainLyrics = rawPlain.trim();
+  }
+
+  if (!syncedLyrics && entry.lyrics !== undefined) {
+    if (Array.isArray(entry.lyrics)) {
+      const lrcLines = [];
+      const plainLines = [];
+      for (const line of entry.lyrics) {
+        if (Array.isArray(line) && line.length >= 2) {
+          const sec = Number(line[0]);
+          const txt = String(line[1] || '').trim();
+          if (Number.isFinite(sec) && sec >= 0 && txt) {
+            lrcLines.push(`${formatSecondsToLrcTag(sec)} ${txt}`);
+          } else if (txt) {
+            plainLines.push(txt);
+          }
+        } else if (line && typeof line === 'object') {
+          const sec = Number(line.timeSec ?? line.time ?? line.startSec);
+          const txt = String(line.text || '').trim();
+          if (Number.isFinite(sec) && sec >= 0 && txt) {
+            lrcLines.push(`${formatSecondsToLrcTag(sec)} ${txt}`);
+          } else if (txt) {
+            plainLines.push(txt);
+          }
+        } else if (typeof line === 'string' && line.trim()) {
+          plainLines.push(line.trim());
+        }
+      }
+      if (lrcLines.length > 0) syncedLyrics = lrcLines.join('\n');
+      if (!plainLyrics && plainLines.length > 0) plainLyrics = plainLines.join('\n');
+    } else if (typeof entry.lyrics === 'string' && entry.lyrics.trim()) {
+      const text = entry.lyrics.trim();
+      if (/\[\d{1,3}:\d{2}/.test(text)) {
+        syncedLyrics = text;
+      } else if (!plainLyrics) {
+        plainLyrics = text;
+      }
+    }
+  }
+
+  return {
+    syncedLyrics,
+    plainLyrics,
+    hasSynced: syncedLyrics.trim().length > 0
+  };
+}
+
+export function parsePlaylistJson(input) {
+  let parsed = input;
+  if (typeof input === 'string') {
+    const clean = input.trim();
+    if (!clean) {
+      throw new Error('Die ausgewählte JSON-Datei ist leer.');
+    }
+    try {
+      parsed = JSON.parse(clean);
+    } catch {
+      throw new Error('Ungültiges JSON-Format in der Playlist-Datei.');
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.songs)) {
+    throw new Error('Ungültige playlist.json: Erwartet wird { version: 1, songs: [...] }.');
+  }
+
+  if (parsed.version !== undefined && Number(parsed.version) !== 1) {
+    throw new Error(`Nicht unterstützte Playlist-Version (${parsed.version}). Erwartet wird Version 1.`);
+  }
+
+  const songs = [];
+  for (const entry of parsed.songs) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawSpotifyId = entry.spotifyId ?? entry.spotify_id ?? entry.trackId ?? '';
+    const spotifyId = String(rawSpotifyId || '').trim() || null;
+    const title = String(entry.title || entry.trackName || entry.name || 'Unbekannter Titel').trim();
+    const artist = String(entry.artist || entry.artistName || 'Unbekannter Artist').trim();
+    const album = String(entry.album || entry.albumName || '').trim();
+
+    let durationSec = 0;
+    if (Number.isFinite(Number(entry.durationSec))) {
+      durationSec = Math.max(0, Math.round(Number(entry.durationSec)));
+    } else if (Number.isFinite(Number(entry.duration))) {
+      durationSec = Math.max(0, Math.round(Number(entry.duration)));
+    } else if (Number.isFinite(Number(entry.durationMs))) {
+      durationSec = Math.max(0, Math.round(Number(entry.durationMs) / 1000));
+    }
+
+    const notes = normalizeNotesArray(entry.notes);
+    const { syncedLyrics, plainLyrics, hasSynced } = normalizePlaylistLyrics(entry);
+
+    songs.push({
+      spotifyId,
+      title,
+      artist,
+      album,
+      durationSec,
+      notes,
+      syncedLyrics,
+      plainLyrics,
+      hasSynced,
+      source: 'playlist'
+    });
+  }
+
+  if (songs.length === 0) {
+    throw new Error('Die Playlist-Datei enthält keine gültigen Songs.');
+  }
+
+  return {
+    version: 1,
+    songs
+  };
+}
+
+// ─── Song-, Profil- & Session-Speicher ───────────────────────────────────────
+
 export async function cleanupLegacyUltraStarSongs() {
   const db = await openDB();
   const tx = db.transaction(['songs', 'audioBlobs'], 'readwrite');
@@ -65,6 +249,11 @@ export async function cleanupLegacyUltraStarSongs() {
   const all = await reqToPromise(songStore.getAll());
 
   for (const song of all) {
+    const isProtectedPlaylist =
+      song.source === 'playlist' ||
+      (Array.isArray(song.notes) && song.notes.length > 0 && song.source !== 'ultrastar' && song.source !== 'demo');
+    if (isProtectedPlaylist) continue;
+
     const isLegacy =
       song.source === 'demo' ||
       song.source === 'ultrastar' ||
@@ -92,24 +281,106 @@ export async function getSong(id) {
   return reqToPromise(tx.objectStore('songs').get(id));
 }
 
+export async function getSongBySpotifyId(spotifyId) {
+  const cleanId = String(spotifyId || '').trim();
+  if (!cleanId) return null;
+  const db = await openDB();
+  const tx = db.transaction('songs', 'readonly');
+  const store = tx.objectStore('songs');
+
+  if (store.indexNames.contains('bySpotifyId')) {
+    const matches = await reqToPromise(store.index('bySpotifyId').getAll(cleanId));
+    if (Array.isArray(matches) && matches.length > 0) {
+      return matches[0];
+    }
+  }
+
+  const all = await reqToPromise(store.getAll());
+  return all.find((s) => s.spotifyId === cleanId) || null;
+}
+
 export async function saveSong(songRecord) {
   const db = await openDB();
   const tx = db.transaction('songs', 'readwrite');
   const now = Date.now();
   const generatedId =
     songRecord.id ||
-    (songRecord.lrclibId
-      ? `lrclib:${songRecord.lrclibId}`
-      : `song:${now}:${Math.random().toString(36).slice(2, 7)}`);
+    (songRecord.spotifyId
+      ? `spotify:${songRecord.spotifyId}`
+      : songRecord.lrclibId
+        ? `lrclib:${songRecord.lrclibId}`
+        : `song:${now}:${Math.random().toString(36).slice(2, 7)}`);
   const record = {
     ...songRecord,
     id: generatedId,
+    spotifyId: songRecord.spotifyId ? String(songRecord.spotifyId).trim() : null,
+    durationSec: Number.isFinite(Number(songRecord.durationSec))
+      ? Math.max(0, Math.round(Number(songRecord.durationSec)))
+      : 0,
+    notes: Array.isArray(songRecord.notes) ? normalizeNotesArray(songRecord.notes) : [],
     createdAt: songRecord.createdAt || now,
     updatedAt: now
   };
   tx.objectStore('songs').put(record);
   await txComplete(tx);
   return record;
+}
+
+export async function importPlaylistPackage(input) {
+  const pkg = parsePlaylistJson(input);
+  const db = await openDB();
+  const tx = db.transaction('songs', 'readwrite');
+  const store = tx.objectStore('songs');
+  const existing = await reqToPromise(store.getAll());
+
+  const bySpotifyId = new Map();
+  for (const s of existing) {
+    if (s.spotifyId) {
+      bySpotifyId.set(s.spotifyId, s);
+    }
+  }
+
+  const now = Date.now();
+  let importedCount = 0;
+  let updatedCount = 0;
+  const savedRecords = [];
+
+  pkg.songs.forEach((song, idx) => {
+    const prev = song.spotifyId ? bySpotifyId.get(song.spotifyId) : null;
+    const recordId = prev
+      ? prev.id
+      : song.spotifyId
+        ? `spotify:${song.spotifyId}`
+        : `playlist:${now}:${idx}`;
+
+    const record = {
+      ...(prev || {}),
+      ...song,
+      id: recordId,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now + idx
+    };
+
+    store.put(record);
+    savedRecords.push(record);
+    if (song.spotifyId) {
+      bySpotifyId.set(song.spotifyId, record);
+    }
+
+    if (prev) {
+      updatedCount += 1;
+    } else {
+      importedCount += 1;
+    }
+  });
+
+  await txComplete(tx);
+  return {
+    importedCount,
+    updatedCount,
+    totalCount: importedCount + updatedCount,
+    songs: savedRecords
+  };
 }
 
 export async function deleteSong(id) {

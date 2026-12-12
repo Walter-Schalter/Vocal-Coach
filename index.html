@@ -51,7 +51,10 @@
       <!-- Ruhiges Live-Feedback (mind. 2,5 s stabil) -->
       <section id="live-hint-banner" class="hint-banner" data-severity="neutral" aria-live="polite">
         <div class="hint-head">
-          <span id="rec-status-pill" class="status-pill">Bereit</span>
+          <div class="hint-pills-left">
+            <span id="rec-status-pill" class="status-pill">Bereit</span>
+            <span id="spotify-sync-pill" class="status-pill status-spotify" hidden>Spotify</span>
+          </div>
           <span id="wakelock-indicator" class="tiny-meta">Display aktiv</span>
         </div>
         <p id="live-hint-text" class="hint-text">
@@ -59,7 +62,7 @@
         </p>
       </section>
 
-      <!-- Mitte: Saubere Pitch-Kurve + 1-Tap-Sync-Lyrics -->
+      <!-- Mitte: Saubere Pitch-Kurve / Ziel-Balken + Synchronisierte Lyrics -->
       <section class="stage-area" aria-label="Tonhöhen-Anzeige und Songtext">
         <div class="pitch-wrap">
           <canvas id="pitch-canvas"></canvas>
@@ -83,7 +86,16 @@
           </div>
         </div>
 
-        <!-- 1-Tap-Sync Lyrics Panel (nur sichtbar, wenn ein Song geladen ist & Modus = Singen) -->
+        <!-- Kompakte 2-Zeilen-Lyrics direkt unter dem Canvas (im Ziel-Balken-Modus) -->
+        <div id="sync-lyrics-strip" class="sync-lyrics-strip" hidden aria-live="off">
+          <div class="sync-lyrics-lines">
+            <p id="sync-lyric-current" class="sync-lyric-current">…</p>
+            <p id="sync-lyric-next" class="sync-lyric-next"></p>
+          </div>
+          <button id="btn-toggle-lyrics-drawer" class="chip-btn" type="button">Text</button>
+        </div>
+
+        <!-- 1-Tap-Sync Lyrics Panel (scrollbar) -->
         <div id="lyrics-panel" class="lyrics-panel" hidden aria-label="Songtext zum Antippen">
           <div class="lyrics-panel-head">
             <span id="lyrics-sync-hint" class="tiny-meta">
@@ -97,11 +109,14 @@
       <!-- Unteres Drittel: Daumen-Zone -->
       <section class="thumb-dock" aria-label="Aufnahme-Steuerung">
         <div id="lyrics-controls-row" class="lyrics-controls-row" hidden>
-          <button id="btn-lyrics-pause" class="chip-btn" type="button">Text pausieren</button>
+          <div class="lyrics-left-actions">
+            <button id="btn-lyrics-pause" class="chip-btn" type="button">Text pausieren</button>
+            <button id="btn-octave-shift" class="chip-btn" type="button" hidden>Okt: Auto</button>
+          </div>
           <div class="nudge-group">
-            <button id="btn-nudge-back" class="chip-btn" type="button">−0,5 s</button>
+            <button id="btn-nudge-back" class="chip-btn" type="button">−0,3 s</button>
             <span id="lyrics-clock" class="timing-clock">0:00</span>
-            <button id="btn-nudge-forward" class="chip-btn" type="button">+0,5 s</button>
+            <button id="btn-nudge-forward" class="chip-btn" type="button">+0,3 s</button>
           </div>
         </div>
 
@@ -139,8 +154,14 @@
         <div id="saved-songs-list" class="saved-songs-list" role="list"></div>
       </div>
 
-      <!-- Daumen-Zone: Direkte In-App-Suche über LRCLIB -->
+      <!-- Daumen-Zone: Playlist-Import & Direkte In-App-Suche über LRCLIB -->
       <div class="thumb-dock">
+        <div class="playlist-import-row">
+          <input id="playlist-file-input" type="file" accept=".json,application/json" hidden>
+          <button id="btn-import-playlist" class="btn-secondary full-width compact-btn" type="button">
+            Playlist (.json) importieren
+          </button>
+        </div>
         <form id="lrclib-search-form" class="search-row">
           <input
             id="lrclib-search-input"
@@ -204,6 +225,67 @@
           <button id="btn-start-calibration" class="btn-secondary full-width compact-btn" type="button">
             Stimmkalibrierung wiederholen (3 Schritte)
           </button>
+        </article>
+
+        <!-- Spotify Live-Sync (OAuth 2.0 PKCE + Bluetooth-Offset) -->
+        <article class="card">
+          <div class="card-head-row">
+            <span class="card-label">Spotify Live-Sync</span>
+            <span id="spotify-status-badge" class="tiny-meta">Getrennt</span>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="spotify-client-id-input">Spotify Client ID</label>
+            <input
+              id="spotify-client-id-input"
+              class="text-input"
+              type="text"
+              placeholder="Client ID aus dem Spotify Dashboard…"
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="spotify-redirect-uri">Redirect-URI (im Dashboard eintragen)</label>
+            <div class="key-input-row">
+              <input
+                id="spotify-redirect-uri"
+                class="text-input mono-input"
+                type="text"
+                readonly
+              >
+              <button id="btn-copy-redirect-uri" class="chip-btn" type="button">Kopieren</button>
+            </div>
+          </div>
+
+          <div class="spotify-action-row">
+            <button id="btn-spotify-connect" class="btn-primary full-width compact-btn" type="button">
+              Mit Spotify verbinden
+            </button>
+            <button id="btn-spotify-disconnect" class="btn-secondary full-width compact-btn btn-danger-outline" type="button" hidden>
+              Trennen
+            </button>
+          </div>
+
+          <div class="field-group">
+            <div class="card-head-row">
+              <label class="field-label" for="spotify-offset-slider">Bluetooth- / Sync-Offset</label>
+              <strong id="spotify-offset-value" class="tiny-meta">0 ms</strong>
+            </div>
+            <input
+              id="spotify-offset-slider"
+              class="range-slider"
+              type="range"
+              min="-1500"
+              max="1500"
+              step="50"
+              value="0"
+            >
+          </div>
+
+          <p class="privacy-note">
+            Anmeldung per OAuth 2.0 PKCE direkt im Browser (ohne Server). Client ID (<code>vc_spotify_client_id</code>), Tokens (<code>vc_spotify_tokens</code>) und Offset (<code>vc_spotify_offset_ms</code>) bleiben lokal.
+          </p>
         </article>
 
         <!-- Gemini API-Einstellungen -->
