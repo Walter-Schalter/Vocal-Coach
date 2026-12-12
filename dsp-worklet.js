@@ -39,10 +39,11 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     // Leicht abgesenktes RMS-Gate für weiche Konsonanten (m, n, l, r, w, v)
     this.noiseFloorDb = -46.0;
 
-    // 3-Frame-Medianfilter (nur gültige Frequenzen), Kontinuitäts-Tracking, 25-ms-Onset & Spike-Rejector
-    this.f0Buf = new Float64Array(3);
-    this.f0Sort = new Float64Array(3);
-    this.f0WriteIdx = 0;
+    // 5-Frame-Medianfilter in MIDI-Halbtönen (nur gültige Werte), Kontinuitäts-Tracking, 25-ms-Onset & Spike-Rejector
+    this.midiBuf = new Float64Array(5);
+    this.midiSort = new Float64Array(5);
+    this.f0Buf = this.midiBuf; // Alias für Abwärtskompatibilität
+    this.midiWriteIdx = 0;
     this.medianCount = 0;
     this.voicedStreak = 0;
     this.prevVoicedF0 = 0;
@@ -75,37 +76,39 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.onsetRefF0 = 0;
     this.pendingJumpF0 = 0;
     this.pendingJumpCount = 0;
-    this.f0WriteIdx = 0;
+    this.midiWriteIdx = 0;
     this.medianCount = 0;
     this.samplesSinceHop = 0;
     this.filledSamples = 0;
     this.ringWriteIdx = 0;
     this.ring.fill(0);
-    for (let i = 0; i < 3; i += 1) {
-      this.f0Buf[i] = 0;
-      this.f0Sort[i] = 0;
+    for (let i = 0; i < 5; i += 1) {
+      this.midiBuf[i] = 0;
+      this.midiSort[i] = 0;
     }
   }
 
   medianOfLastFrames() {
     const n = this.medianCount;
-    if (n <= 0) return 0;
+    if (n <= 0) return null;
     for (let i = 0; i < n; i += 1) {
-      const idx = (this.f0WriteIdx - 1 - i + 3) % 3;
-      this.f0Sort[i] = this.f0Buf[idx];
+      const idx = (this.midiWriteIdx - 1 - i + 5) % 5;
+      this.midiSort[i] = this.midiBuf[idx];
     }
     for (let i = 1; i < n; i += 1) {
-      const key = this.f0Sort[i];
+      const key = this.midiSort[i];
       let j = i - 1;
-      while (j >= 0 && this.f0Sort[j] > key) {
-        this.f0Sort[j + 1] = this.f0Sort[j];
+      while (j >= 0 && this.midiSort[j] > key) {
+        this.midiSort[j + 1] = this.midiSort[j];
         j -= 1;
       }
-      this.f0Sort[j + 1] = key;
+      this.midiSort[j + 1] = key;
     }
-    if (n === 1) return this.f0Sort[0];
-    if (n === 2) return 0.5 * (this.f0Sort[0] + this.f0Sort[1]);
-    return this.f0Sort[1];
+    if ((n & 1) === 1) {
+      return this.midiSort[n >> 1];
+    }
+    const hi = n >> 1;
+    return 0.5 * (this.midiSort[hi - 1] + this.midiSort[hi]);
   }
 
   process(inputs) {
@@ -140,7 +143,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       this.prevVoicedF0 = 0;
       this.lastAcceptedF0 = 0;
       this.medianCount = 0;
-      this.f0WriteIdx = 0;
+      this.midiWriteIdx = 0;
       this.pendingJumpF0 = 0;
       this.pendingJumpCount = 0;
       this.onsetTimeSec = -1;
@@ -256,7 +259,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
           this.pendingJumpCount = 0;
           this.pendingJumpF0 = 0;
           this.medianCount = 0;
-          this.f0WriteIdx = 0;
+          this.midiWriteIdx = 0;
         } else {
           this.pendingJumpF0 = candidateF0;
           this.pendingJumpCount = 1;
@@ -269,16 +272,28 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // 3-Frame-Medianfilter ausschließlich mit gültigen Frequenzen füttern
-    this.f0Buf[this.f0WriteIdx] = candidateF0;
-    this.f0WriteIdx = (this.f0WriteIdx + 1) % 3;
-    if (this.medianCount < 3) {
+    // 5-Frame-Medianfilter in MIDI-Halbtönen ausschließlich mit gültigen Werten füttern (niemals 0 oder null)
+    const rawMidi = 69 + 12 * Math.log2(candidateF0 / 440);
+    if (!Number.isFinite(rawMidi)) {
+      this.emitUnvoiced(rms, dbfs, yinResult.clarity);
+      return;
+    }
+
+    this.midiBuf[this.midiWriteIdx] = rawMidi;
+    this.midiWriteIdx = (this.midiWriteIdx + 1) % 5;
+    if (this.medianCount < 5) {
       this.medianCount += 1;
     }
     this.voicedStreak += 1;
     this.unvoicedGapFrames = 0;
 
-    const smoothF0 = this.medianOfLastFrames();
+    const midi = this.medianOfLastFrames();
+    if (!Number.isFinite(midi)) {
+      this.emitUnvoiced(rms, dbfs, yinResult.clarity);
+      return;
+    }
+
+    const smoothF0 = 440 * Math.pow(2, (midi - 69) / 12);
     if (!Number.isFinite(smoothF0) || smoothF0 < MIN_VOCAL_HZ || smoothF0 > MAX_VOCAL_HZ) {
       this.emitUnvoiced(rms, dbfs, yinResult.clarity);
       return;
@@ -287,7 +302,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.prevVoicedF0 = smoothF0;
     this.lastAcceptedF0 = smoothF0;
 
-    const midi = 69 + 12 * Math.log2(smoothF0 / 440);
     const nearestMidi = Math.round(midi);
     const cents = (midi - nearestMidi) * 100;
 

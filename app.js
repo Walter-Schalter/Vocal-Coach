@@ -91,10 +91,16 @@ export function computeAutoOctaveShift(notes, profile) {
   if (midis.length === 0) return 0;
 
   const songMedian = medianOf(midis);
-  const vocalCenter =
-    profile && Number.isFinite(profile.lowMidi) && Number.isFinite(profile.highMidi)
-      ? (profile.lowMidi + profile.highMidi) / 2
-      : 60;
+  const isCalibrated = Boolean(
+    profile &&
+    profile.calibrated &&
+    Number.isFinite(profile.lowMidi) &&
+    Number.isFinite(profile.highMidi)
+  );
+  // Fallback C3 (48) – F4 (65) für Bariton (Mitte 56,5; Standardfenster A2–G4 Mitte 56,0)
+  const vocalCenter = isCalibrated
+    ? (profile.lowMidi + profile.highMidi) / 2
+    : (48 + 65) / 2;
 
   const candidates = [0, -12, 12];
   let bestShift = 0;
@@ -107,6 +113,51 @@ export function computeAutoOctaveShift(notes, profile) {
     }
   }
   return bestShift;
+}
+
+function percentileSorted(sorted, q) {
+  if (!sorted.length) return 56;
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const weight = pos - lo;
+  return sorted[lo] * (1 - weight) + sorted[hi] * weight;
+}
+
+export function computePercentileViewportBounds(
+  notes,
+  octaveShift = 0,
+  fallbackMin = 45,
+  fallbackMax = 67
+) {
+  if (!Array.isArray(notes) || notes.length === 0) {
+    const mid = (fallbackMin + fallbackMax) / 2;
+    return { minMidi: mid - 9, maxMidi: mid + 9 };
+  }
+
+  const shifted = notes
+    .map((n) => (Array.isArray(n) ? Number(n[2]) + octaveShift : NaN))
+    .filter((m) => Number.isFinite(m))
+    .sort((a, b) => a - b);
+
+  if (shifted.length === 0) {
+    const mid = (fallbackMin + fallbackMax) / 2;
+    return { minMidi: mid - 9, maxMidi: mid + 9 };
+  }
+
+  const p10 = percentileSorted(shifted, 0.10);
+  const p90 = percentileSorted(shifted, 0.90);
+  const center = (p10 + p90) / 2;
+  const coreSpan = Math.max(0, p90 - p10);
+  const span = coreSpan > 13
+    ? Math.min(24, coreSpan + 4)
+    : Math.max(16, Math.min(18, coreSpan + 5));
+
+  return {
+    minMidi: center - span / 2,
+    maxMidi: center + span / 2
+  };
 }
 
 export function findActiveTargetNote(notes, timeSec, octaveShift = 0, toleranceSec = 0.08) {
@@ -148,11 +199,11 @@ export function evaluatePitchAgainstTarget(sungMidi, targetMidi) {
   }
   const centsDiff = Math.round((sungMidi - targetMidi) * 100);
   const absCents = Math.abs(centsDiff);
-  if (absCents <= 25) {
+  if (absCents <= 35) {
     return { centsDiff, status: 'good', color: '#10B981', arrow: '' };
   }
   const arrow = centsDiff < 0 ? '↑' : '↓';
-  if (absCents <= 60) {
+  if (absCents <= 70) {
     return { centsDiff, status: 'warn', color: '#F59E0B', arrow };
   }
   return { centsDiff, status: 'bad', color: '#EF4444', arrow };
@@ -201,7 +252,7 @@ export function findSyncLyricPair(lyrics, timeSec) {
   };
 }
 
-export function buildPitchRenderModel(pitchTrail, now, windowMs = 5500, emaAlpha = 0.35) {
+export function buildPitchRenderModel(pitchTrail, now, windowMs = 5500, emaAlpha = 0.20) {
   const segments = [];
   const bridges = [];
   let currentSeg = [];
@@ -703,12 +754,12 @@ function initApp() {
   const DEFAULT_PROFILE = {
     id: 'default',
     calibrated: false,
-    lowMidi: 48,
-    lowHz: 130.81,
-    passaggioMidi: 62,
-    passaggioHz: 293.66,
-    highMidi: 72,
-    highHz: 523.25
+    lowMidi: 45,       // A2 (Bariton-Standardfenster A2–G4)
+    lowHz: 110.0,
+    passaggioMidi: 57, // A3
+    passaggioHz: 220.0,
+    highMidi: 67,      // G4
+    highHz: 392.0
   };
 
   const state = {
@@ -749,9 +800,11 @@ function initApp() {
 
     // Live Telemetry & Canvas
     latestPitch: null,
+    liveEmaMidi: null,
+    liveEmaTs: 0,
     pitchTrail: [],
-    viewportMinMidi: 46,
-    viewportMaxMidi: 74,
+    viewportMinMidi: 47,
+    viewportMaxMidi: 65,
     analyzer: new TakeAnalyzer(),
     holdDrill: new HoldToneDrill(),
     slideDrill: new PassaggioSlideDrill(),
@@ -1060,12 +1113,29 @@ function initApp() {
   function handleDspFrame(frame) {
     if (!frame) return;
     const now = performance.now();
-    const midi = Number.isFinite(frame.midi) ? frame.midi : hzToMidi(frame.f0);
-    const voiced = Boolean(frame.voiced) && Number.isFinite(midi);
+    const rawMidi = Number.isFinite(frame.midi) ? frame.midi : hzToMidi(frame.f0);
+    const voiced = Boolean(frame.voiced) && Number.isFinite(rawMidi);
+
+    let smoothedMidi = rawMidi;
+    if (voiced) {
+      const dt = now - state.liveEmaTs;
+      const dSemi = state.liveEmaMidi !== null ? Math.abs(rawMidi - state.liveEmaMidi) : 0;
+      if (state.liveEmaMidi === null || dt > 110 || dSemi > 6.0) {
+        smoothedMidi = rawMidi;
+      } else {
+        smoothedMidi = state.liveEmaMidi + 0.20 * (rawMidi - state.liveEmaMidi);
+      }
+      state.liveEmaMidi = smoothedMidi;
+      state.liveEmaTs = now;
+    } else if (now - state.liveEmaTs > 110) {
+      state.liveEmaMidi = null;
+    }
+
     const frameWithTs = {
       voiced,
       f0: frame.f0,
-      midi,
+      midi: voiced ? smoothedMidi : null,
+      rawMidi,
       nearestMidi: frame.nearestMidi,
       cents: frame.cents || 0,
       clarity: frame.clarity || 0,
@@ -1085,7 +1155,7 @@ function initApp() {
     state.analyzer.pushFrame(frameWithTs);
 
     if (voiced) {
-      const zoneInfo = classifyVocalZone(midi, state.profile);
+      const zoneInfo = classifyVocalZone(smoothedMidi, state.profile);
       let inHoldBand = false;
 
       if (state.drillMode === 'hold') {
@@ -1098,7 +1168,7 @@ function initApp() {
       const songClock = getActiveSongClock(now);
       state.pitchTrail.push({
         ts: now,
-        midi,
+        midi: rawMidi,
         zone: zoneInfo.zone,
         inHoldBand,
         songTimeSec: songClock.timeSec
@@ -1132,7 +1202,12 @@ function initApp() {
       dom.liveHintBanner.dataset.severity = hint.severity;
     }
     if (dom.liveHintText) {
-      dom.liveHintText.textContent = hint.text;
+      if (!state.isRecording && !state.profile.calibrated) {
+        dom.liveHintText.textContent =
+          'Unkalibriert (Bariton-Standard A2–G4 aktiv). Für exakte Stimmanpassung unter „Profil & KI“ kalibrieren.';
+      } else {
+        dom.liveHintText.textContent = hint.text;
+      }
     }
     if (dom.liveStabilityBadge) {
       dom.liveStabilityBadge.textContent = `Stabilität ${summary.stabilityPct} %`;
@@ -1153,11 +1228,11 @@ function initApp() {
 
       const note = activeTarget
         ? midiToNoteName(activeTarget.targetMidi)
-        : midiToNoteName(frame.nearestMidi ?? Math.round(frame.midi));
+        : midiToNoteName(Math.round(frame.midi));
 
-      let cents = Math.round(frame.cents || 0);
+      let cents = Math.round((frame.midi - Math.round(frame.midi)) * 100);
       let arrowSuffix = '';
-      let accuracyState = Math.abs(cents) <= 15 ? 'good' : Math.abs(cents) <= 30 ? 'warn' : 'far';
+      let accuracyState = Math.abs(cents) <= 35 ? 'good' : Math.abs(cents) <= 70 ? 'warn' : 'far';
 
       if (activeTarget) {
         const evalRes = evaluatePitchAgainstTarget(frame.midi, activeTarget.targetMidi);
@@ -1178,8 +1253,8 @@ function initApp() {
         dom.centMeterDot.dataset.accuracy = accuracyState;
       }
       if (dom.liveZoneBadge) {
-        dom.liveZoneBadge.dataset.zone = zone.zone;
-        dom.liveZoneBadge.textContent = zone.label;
+        dom.liveZoneBadge.dataset.zone = state.profile.calibrated ? zone.zone : 'none';
+        dom.liveZoneBadge.textContent = state.profile.calibrated ? zone.label : 'Unkalibriert · A2–G4';
       }
     } else {
       if (dom.liveNoteBadge) dom.liveNoteBadge.textContent = '--';
@@ -1190,7 +1265,7 @@ function initApp() {
       }
       if (dom.liveZoneBadge) {
         dom.liveZoneBadge.dataset.zone = 'none';
-        dom.liveZoneBadge.textContent = state.profile.calibrated ? 'Stimmpause' : 'Unkalibriert';
+        dom.liveZoneBadge.textContent = state.profile.calibrated ? 'Stimmpause' : 'Unkalibriert · A2–G4';
       }
     }
 
@@ -1411,6 +1486,8 @@ function initApp() {
     state.holdDrill.reset();
     state.slideDrill.reset();
     state.pitchTrail = [];
+    state.liveEmaMidi = null;
+    state.liveEmaTs = 0;
     state.lyricsPlaying = false;
     state.lyricsPaused = false;
     state.lyricsAnchorSongSec = 0;
@@ -1488,30 +1565,32 @@ function initApp() {
     const futureSec = 4.5;
     const totalSpanSec = pastSec + futureSec; // 6.0 s -> nowX bei 25% Breite
 
-    // Auto-Viewport smooth tracking (in Target-Bar-Modus anhand sichtbarer Ziel-Noten zentrieren)
-    let targetCenter = state.profile.calibrated ? state.profile.passaggioMidi : 60;
+    // Stabile Y-Achse: 10.-90. Perzentil (16-18 Halbtöne) inkl. aktivem Oktav-Shift + träger Lerp 0.04
+    let desiredMin = state.profile.lowMidi - 1;
+    let desiredMax = state.profile.highMidi + 1;
     if (withTargets) {
-      const visibleNotes = state.activeSong.notes.filter(
-        (n) => n[1] >= songTime - pastSec && n[0] <= songTime + futureSec
+      const bounds = computePercentileViewportBounds(
+        state.activeSong.notes,
+        state.octaveShift,
+        state.profile.lowMidi,
+        state.profile.highMidi
       );
-      if (visibleNotes.length > 0) {
-        const sumMidi = visibleNotes.reduce((acc, n) => acc + n[2] + state.octaveShift, 0);
-        targetCenter = sumMidi / visibleNotes.length;
-      } else {
-        targetCenter = medianOf(state.activeSong.notes.map((n) => n[2])) + state.octaveShift;
-      }
+      desiredMin = bounds.minMidi;
+      desiredMax = bounds.maxMidi;
     } else {
+      let targetCenter = state.profile.calibrated
+        ? state.profile.passaggioMidi
+        : (state.profile.lowMidi + state.profile.highMidi) / 2;
       const recentVoiced = state.pitchTrail.filter((p) => !p.break && p.ts > now - 3500);
       if (recentVoiced.length > 0) {
-        const avgMidi = recentVoiced.reduce((acc, p) => acc + p.midi, 0) / recentVoiced.length;
-        targetCenter = avgMidi;
+        targetCenter = recentVoiced.reduce((acc, p) => acc + p.midi, 0) / recentVoiced.length;
       }
+      desiredMin = targetCenter - 9;
+      desiredMax = targetCenter + 9;
     }
 
-    const desiredMin = targetCenter - 13;
-    const desiredMax = targetCenter + 13;
-    state.viewportMinMidi += (desiredMin - state.viewportMinMidi) * 0.08;
-    state.viewportMaxMidi += (desiredMax - state.viewportMaxMidi) * 0.08;
+    state.viewportMinMidi += (desiredMin - state.viewportMinMidi) * 0.04;
+    state.viewportMaxMidi += (desiredMax - state.viewportMaxMidi) * 0.04;
 
     const minMidi = state.viewportMinMidi;
     const maxMidi = state.viewportMaxMidi;
@@ -1644,17 +1723,17 @@ function initApp() {
 
       ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
       ctx.font = `600 ${Math.round(9.5 * dpr)}px system-ui, sans-serif`;
-      ctx.fillText('Jetzt', nowX + 5 * dpr, 10 * dpr);
+      ctx.fillText('Jetzt', nowX + 5 * dpr, h - 10 * dpr);
     }
 
-    // Live-Pitch-Kurve mit EMA-Glättung, Konsonanten-Überbrückung (<=110 ms & <=4 st) und harten moveTo-Sprüngen
+    // Live-Pitch-Kurve: EMA (alpha = 0.20) in MIDI-Halbtönen, abgerundete Leuchtspur (lineWidth = 4) + Bezier-Glättung
     const trailWindowMs = withTargets ? pastSec * 1000 : 5500;
     const rightMargin = withTargets ? nowX : w * 0.86;
     const { segments, bridges, latestRendered } = buildPitchRenderModel(
       state.pitchTrail,
       now,
       trailWindowMs,
-      0.35
+      0.20
     );
 
     const toCanvasPt = (pt) => {
@@ -1700,7 +1779,7 @@ function initApp() {
     // Kurze Konsonanten-Lücken (<= 110 ms & <= 4 Halbtöne) dünner & leicht transparent überbrücken
     if (bridges.length > 0) {
       ctx.save();
-      ctx.lineWidth = 2.0 * dpr;
+      ctx.lineWidth = 2.4 * dpr;
       ctx.globalAlpha = 0.5;
       for (const b of bridges) {
         const p1 = toCanvasPt(b.from);
@@ -1714,18 +1793,21 @@ function initApp() {
       ctx.restore();
     }
 
-    // Stabile Gesangs-Segmente: bei Pausen >110 ms oder Sprüngen >6 st immer neues Segment mit moveTo()
-    ctx.lineWidth = 3.2 * dpr;
+    // Stabile Leuchtspur (lineWidth = 4, sanfter Glow, glatte quadratische Bezier-Übergänge)
     for (const seg of segments) {
       if (seg.length === 0) continue;
       const pts = seg.map(toCanvasPt);
       const color = pickColor(pts[pts.length - 1]);
 
+      ctx.save();
       ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 4 * dpr;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 10 * dpr;
       ctx.beginPath();
       if (pts.length === 1) {
-        ctx.arc(pts[0].x, pts[0].y, 2 * dpr, 0, Math.PI * 2);
-        ctx.fillStyle = color;
+        ctx.arc(pts[0].x, pts[0].y, 2.2 * dpr, 0, Math.PI * 2);
         ctx.fill();
       } else {
         ctx.moveTo(pts[0].x, pts[0].y);
@@ -1738,27 +1820,34 @@ function initApp() {
         ctx.lineTo(tail.x, tail.y);
         ctx.stroke();
       }
+      ctx.restore();
     }
 
-    // Aktiver Cursor-Punkt auf dem geglätteten Pfad (+ Richtungs-Pfeil im Ziel-Balken-Modus)
+    // Klarer, stabiler Positions-Punkt exakt an der "Jetzt"-Linie
     if (latestRendered && now - latestRendered.ts < 150) {
       const cPt = toCanvasPt(latestRendered);
+      const anchorX = withTargets ? nowX : rightMargin;
       const dotColor = pickColor(cPt);
 
+      ctx.save();
+      ctx.shadowColor = dotColor;
+      ctx.shadowBlur = 12 * dpr;
       ctx.fillStyle = dotColor;
       ctx.beginPath();
-      ctx.arc(cPt.x, cPt.y, 5.5 * dpr, 0, Math.PI * 2);
+      ctx.arc(anchorX, cPt.y, 6 * dpr, 0, Math.PI * 2);
       ctx.fill();
 
+      ctx.shadowBlur = 0;
       ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 1.5 * dpr;
+      ctx.lineWidth = 1.8 * dpr;
       ctx.stroke();
 
       if (withTargets && liveTargetEval && liveTargetEval.arrow) {
         ctx.fillStyle = liveTargetEval.color;
         ctx.font = `700 ${Math.round(14 * dpr)}px system-ui, sans-serif`;
-        ctx.fillText(liveTargetEval.arrow, cPt.x + 10 * dpr, cPt.y);
+        ctx.fillText(liveTargetEval.arrow, anchorX + 10 * dpr, cPt.y);
       }
+      ctx.restore();
     }
   }
 
@@ -1857,12 +1946,24 @@ function initApp() {
     state.activeLyricIndex = -1;
     if (dom.lyricsClock) dom.lyricsClock.textContent = '0:00';
 
+    if (hasTargetNotes(state.activeSong)) {
+      const initBounds = computePercentileViewportBounds(
+        state.activeSong.notes,
+        state.octaveShift,
+        state.profile.lowMidi,
+        state.profile.highMidi
+      );
+      state.viewportMinMidi = initBounds.minMidi;
+      state.viewportMaxMidi = initBounds.maxMidi;
+    }
+
     updateActiveSongHeader();
     renderLyricsList();
     updateLyricsControlsUI();
     updateOctaveButtonUI();
     updateSyncLyricsUI(0);
     setDrillMode(state.drillMode);
+    updateLiveTelemetryUI(null);
     updateSpotifyLivePill(state.spotifyPoller?.getInterpolatedState() || {});
   }
 
@@ -2322,9 +2423,14 @@ function initApp() {
         highHz: Number(midiToHz(high).toFixed(2))
       });
       state.profile = saved;
+      if (state.octaveAuto && hasTargetNotes()) {
+        state.octaveShift = computeAutoOctaveShift(state.activeSong.notes, state.profile);
+        updateOctaveButtonUI();
+      }
       closeCalibrationModal(false);
       renderProfileView();
       setDrillMode(state.drillMode);
+      updateLiveTelemetryUI(null);
       showToast(`Stimmprofil gespeichert (${midiToNoteName(low)} – ${midiToNoteName(high)}).`);
     }
   }
@@ -2455,13 +2561,13 @@ function initApp() {
   function renderProfileView() {
     const p = state.profile;
     if (dom.profileCalBadge) {
-      dom.profileCalBadge.textContent = p.calibrated ? 'Kalibriert' : 'Standardwerte';
+      dom.profileCalBadge.textContent = p.calibrated ? 'Kalibriert' : 'Bariton-Standard (A2–G4)';
       dom.profileCalBadge.classList.toggle('badge-good', Boolean(p.calibrated));
     }
     if (dom.profileStatusText) {
       dom.profileStatusText.textContent = p.calibrated
         ? 'Dein Stimmumfang und deine persönliche Übergangszone sind aktiv.'
-        : 'Noch nicht kalibriert – starte die kurze Messung für genaue Zonen.';
+        : 'Noch nicht kalibriert – Bariton-Standardfenster (A2–G4) aktiv.';
     }
     if (dom.profileLowNote) dom.profileLowNote.textContent = midiToNoteName(p.lowMidi);
     if (dom.profilePassaggioNote) dom.profilePassaggioNote.textContent = midiToNoteName(p.passaggioMidi);
@@ -2935,7 +3041,8 @@ function initApp() {
       spotifyCallback = { handled: true, ok: false, error: err.message };
     }
 
-    state.profile = (await getVoiceProfile()) || { ...DEFAULT_PROFILE };
+    const loadedProfile = await getVoiceProfile();
+    state.profile = loadedProfile && loadedProfile.calibrated ? loadedProfile : { ...DEFAULT_PROFILE };
     state.songs = await getAllSongs();
     state.sessions = await getRecentSessions(20);
 
@@ -2957,6 +3064,7 @@ function initApp() {
     renderSavedSongs();
     renderHistory();
     setDrillMode('sing');
+    updateLiveTelemetryUI(null);
     registerServiceWorker();
     syncSpotifyPollingState();
 
