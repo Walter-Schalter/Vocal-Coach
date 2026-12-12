@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="description" content="Offline-fähiger Echtzeit-Gesangstrainer auf Basis von UltraStar-Songdateien mit Tonhöhen-Erkennung, Register-Analyse und Live-Coaching.">
+  <title>StimmCoach – Persönlicher Gesangstrainer</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TAB 1: LIVE-TRAINING -->
+    <main id="view-training" class="view active" aria-label="Gesangstraining">
+      <h1 class="sr-only">StimmCoach Echtzeit-Gesangstraining</h1>
+
+      <!-- Oberes Drittel: Ruhiger Live-Coach-Banner (ohne Flackern, mind. 2,5 s) -->
+      <section id="coach-banner" class="coach-banner" data-severity="neutral" aria-live="polite">
+        <div class="coach-banner-head">
+          <span id="sync-status-pill" class="status-pill status-waiting">Bereit</span>
+          <span id="wakelock-indicator" class="tiny-meta" title="Display bleibt aktiv">Display aktiv</span>
+        </div>
+        <p id="coach-tip-text" class="coach-tip-text">
+          Tippe unten auf „Start“ und singe einfach los – ich erkenne deine Stelle automatisch.
+        </p>
+      </section>
+
+      <!-- Song-Info & Zeilen-Sprung -->
+      <div class="song-strip">
+        <div class="song-strip-meta">
+          <strong id="active-song-title" class="song-strip-title">Lade Song…</strong>
+          <span id="active-song-artist" class="song-strip-artist"></span>
+        </div>
+        <div class="song-strip-actions">
+          <button id="btn-instrumental-toggle" class="chip-btn" type="button" hidden aria-pressed="true">
+            Instrumental: An
+          </button>
+          <button id="btn-open-lines" class="chip-btn" type="button" aria-label="Textzeilen zum direkten Springen öffnen">
+            Zeilen
+          </button>
+        </div>
+      </div>
+
+      <!-- Mitte: Piano-Roll & Live-Telemetrie -->
+      <section class="stage-area" aria-label="Tonhöhen-Anzeige">
+        <div class="piano-roll-wrap">
+          <canvas id="piano-roll-canvas"></canvas>
+
+          <div class="telemetry-overlay" aria-hidden="true">
+            <div class="telemetry-chip">
+              <span id="live-note-badge" class="telemetry-value">–</span>
+              <span id="live-cents-badge" class="telemetry-sub">0 ct</span>
+            </div>
+            <div class="telemetry-chip telemetry-right">
+              <span id="live-register-badge" class="register-badge" data-register="none">Stimme: –</span>
+              <span id="live-breath-badge" class="telemetry-sub">Klang: –</span>
+            </div>
+          </div>
+
+          <div id="waiting-overlay" class="waiting-overlay" hidden>
+            <span class="waiting-dot"></span>
+            <span>Warte auf deinen Einsatz…</span>
+          </div>
+        </div>
+
+        <!-- Tappbare Lyrics-Vorschau -->
+        <button id="lyrics-box" class="lyrics-box" type="button" aria-label="Aktuelle Textzeile – tippen zum Zeilenwechsel">
+          <span id="lyric-current" class="lyric-current">Wähle einen Song oder starte das Training</span>
+          <span id="lyric-next" class="lyric-next"></span>
+        </button>
+      </section>
+
+      <!-- Unteres Drittel: Daumen-Zone für Einhandbedienung -->
+      <section class="thumb-dock" aria-label="Trainings-Steuerung">
+        <div class="octave-row">
+          <div class="segmented" role="group" aria-label="Oktav-Umschalter">
+            <button type="button" class="seg-btn" data-octave="-12">-1 Okt</button>
+            <button type="button" class="seg-btn active" data-octave="0">Original</button>
+            <button type="button" class="seg-btn" data-octave="12">+1 Okt</button>
+          </div>
+          <span id="octave-hint" class="octave-hint">Passende Tonlage</span>
+        </div>
+
+        <div class="transport-row">
+          <button id="btn-reset-session" class="btn-secondary transport-side" type="button">
+            Reset
+          </button>
+          <button id="btn-start-pause" class="btn-primary transport-main" type="button">
+            Start
+          </button>
+          <button id="btn-finish-session" class="btn-secondary transport-side" type="button" disabled>
+            Fertig
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: SONG-BIBLIOTHEK & 1-TAP-USDB-IMPORT -->
+    <section id="view-library" class="view" hidden aria-label="Song-Bibliothek">
+      <header class="view-header">
+        <div>
+          <h2>Song-Bibliothek</h2>
+          <p id="library-count-text" class="view-subtitle">Offline gespeichert in deinem Gerät</p>
+        </div>
+        <div class="header-actions">
+          <button id="btn-search-usdbeu" class="chip-btn" type="button" title="Alternativ auf usdb.eu suchen">
+            usdb.eu
+          </button>
+          <button id="btn-restore-demos" class="chip-btn" type="button">Demos laden</button>
+        </div>
+      </header>
+
+      <div id="song-list" class="scroll-list" role="list"></div>
+
+      <!-- Daumen-Zone: Suche, USDB & 1-Tap-Import -->
+      <div class="thumb-dock library-dock">
+        <div class="search-row">
+          <input
+            id="usdb-search-input"
+            class="text-input"
+            type="search"
+            placeholder="Song oder Künstler…"
+            autocomplete="off"
+          >
+          <button id="btn-search-usdb" class="btn-secondary" type="button">
+            Auf USDB suchen
+          </button>
+        </div>
+        <div class="import-row">
+          <button id="btn-paste-clipboard" class="btn-primary import-main" type="button">
+            Aus Zwischenablage einfügen
+          </button>
+          <button id="btn-pick-file" class="btn-secondary import-side" type="button">
+            .txt-Datei wählen
+          </button>
+        </div>
+      </div>
+
+      <input id="file-txt-input" type="file" accept=".txt,text/plain" hidden>
+      <input id="file-audio-input" type="file" accept="audio/*" hidden>
+    </section>
+
+    <!-- TAB 3: STIMMPROFIL & VERLAUF -->
+    <section id="view-profile" class="view" hidden aria-label="Stimmprofil">
+      <header class="view-header">
+        <div>
+          <h2>Dein Stimmprofil</h2>
+          <p id="profile-status-text" class="view-subtitle">Kalibriert für automatische Oktav-Anpassung</p>
+        </div>
+      </header>
+
+      <div class="scroll-list profile-scroll">
+        <article class="card">
+          <div class="profile-headline">
+            <span class="card-label">Eingestellter Stimmumfang</span>
+            <strong id="profile-range-label" class="profile-range-title">–</strong>
+          </div>
+
+          <div class="range-bar-wrap" aria-hidden="true">
+            <div class="range-track">
+              <div id="range-fill" class="range-fill"></div>
+              <div id="range-passaggio-mark" class="range-passaggio-mark"></div>
+            </div>
+            <div class="range-legend">
+              <span>Bruststimme</span>
+              <span class="cyan-text">Übergang</span>
+              <span>Kopfstimme</span>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <span class="metric-label">Tiefer Grundton</span>
+              <strong id="profile-low-note" class="metric-value">–</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Übergangszone</span>
+              <strong id="profile-passaggio-note" class="metric-value cyan-text">–</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Kopfstimme</span>
+              <strong id="profile-high-note" class="metric-value">–</strong>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head-row">
+            <span class="card-label">Letzte Gesangs-Sessions</span>
+            <span id="profile-sessions-count" class="tiny-meta">0</span>
+          </div>
+          <div id="recent-sessions-list" class="sessions-list">
+            <p class="empty-hint">Noch keine abgeschlossenen Sessions. Starte deinen ersten Song!</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- Daumen-Zone: Kalibrierung wiederholen -->
+      <div class="thumb-dock">
+        <button id="btn-recalibrate" class="btn-primary full-width" type="button">
+          Stimmkalibrierung wiederholen (20 Sek.)
+        </button>
+      </div>
+    </section>
+
+    <!-- UNTERE NAVIGATION (DAUMEN-ZONE) -->
+    <nav class="bottom-nav" aria-label="Hauptnavigation">
+      <button type="button" class="nav-btn active" data-tab="training" aria-current="page">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" y1="19" x2="12" y2="22"/>
+        </svg>
+        <span>Training</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="library">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 18V5l12-2v13"/>
+          <circle cx="6" cy="18" r="3"/>
+          <circle cx="18" cy="16" r="3"/>
+        </svg>
+        <span>Song-Bibliothek</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="profile">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 12h3l2-6 4 12 3-8 2 4h6"/>
+        </svg>
+        <span>Stimmprofil</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- MODAL 1: 20-SEKUNDEN STIMMKALIBRIERUNG -->
+  <div id="calibration-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="cal-title">
+    <div class="modal-sheet">
+      <div class="modal-top">
+        <span id="cal-step-badge" class="status-pill">Schritt 1 von 3</span>
+        <button id="btn-cal-skip" class="chip-btn" type="button">Später einrichten</button>
+      </div>
+
+      <h2 id="cal-title" class="modal-title">Bequemer tiefer Ton</h2>
+      <p id="cal-instruction" class="modal-desc">
+        Summe oder singe ca. 3 Sekunden lang einen ganz entspannten, tiefen Ton (z. B. ein lockeres „Mmm“).
+      </p>
+
+      <div class="cal-meter-card">
+        <div class="cal-live-readout">
+          <strong id="cal-live-note" class="cal-note">Bereit</strong>
+          <span id="cal-live-hz" class="tiny-meta">Mikrofon wartet…</span>
+        </div>
+        <div class="cal-progress-track">
+          <div id="cal-progress-fill" class="cal-progress-fill"></div>
+        </div>
+        <p id="cal-status-hint" class="cal-status-hint">
+          Tippe unten auf „Messung starten“, sobald es ruhig um dich herum ist.
+        </p>
+      </div>
+
+      <div class="cal-steps-dots" aria-hidden="true">
+        <span class="step-dot active" data-cal-dot="1"></span>
+        <span class="step-dot" data-cal-dot="2"></span>
+        <span class="step-dot" data-cal-dot="3"></span>
+      </div>
+
+      <div class="modal-thumb-actions">
+        <button id="btn-cal-action" class="btn-primary full-width" type="button">
+          Messung starten
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: POST-TAKE AUSWERTUNG & EIGENE AUFNAHME -->
+  <div id="summary-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="sum-title">
+    <div class="modal-sheet summary-sheet">
+      <div class="modal-top">
+        <span id="sum-highscore-badge" class="status-pill status-good" hidden>Neuer Bestwert!</span>
+        <button id="btn-sum-close" class="chip-btn" type="button">Schließen</button>
+      </div>
+
+      <h2 id="sum-title" class="modal-title">Deine Auswertung</h2>
+      <p id="sum-song-name" class="view-subtitle"></p>
+
+      <div class="score-hero">
+        <div class="score-ring">
+          <strong id="sum-overall-score" class="score-big">0 %</strong>
+          <span class="tiny-meta">Gesamt-Score</span>
+        </div>
+        <div class="score-subgrid">
+          <div class="metric-box">
+            <span class="metric-label">Trefferquote</span>
+            <strong id="sum-intonation-pct" class="metric-value">0 %</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Phrasen-Stabilität</span>
+            <strong id="sum-stability-pct" class="metric-value">0 %</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Persönl. Bestwert</span>
+            <strong id="sum-best-score" class="metric-value">–</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="card recording-card">
+        <span class="card-label">Eigene Stimme trocken anhören</span>
+        <audio id="take-playback-audio" controls playsinline></audio>
+        <p id="take-playback-empty" class="tiny-meta" hidden>
+          Für diesen Durchgang liegt keine Audioaufnahme vor.
+        </p>
+      </div>
+
+      <div class="card">
+        <span class="card-label">Top-3-Verbesserungstipps</span>
+        <div id="sum-tips-list" class="tips-list"></div>
+      </div>
+
+      <div class="modal-thumb-actions two-col">
+        <button id="btn-sum-library" class="btn-secondary" type="button">Song-Liste</button>
+        <button id="btn-sum-retry" class="btn-primary" type="button">Nochmal singen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: TEXTZEILEN ZUM DIREKTEN ANSPRINGEN -->
+  <div id="lines-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="lines-title">
+    <div class="modal-sheet">
+      <div class="modal-top">
+        <h2 id="lines-title" class="modal-title">Textzeile anspringen</h2>
+        <button id="btn-lines-close" class="chip-btn" type="button">Schließen</button>
+      </div>
+      <div id="lines-jump-list" class="lines-jump-list"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: MANUELLES EINFÜGEN (FALLBACK FÜR ZWISCHENABLAGE) -->
+  <div id="paste-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="paste-title">
+    <div class="modal-sheet">
+      <div class="modal-top">
+        <h2 id="paste-title" class="modal-title">UltraStar-Text einfügen</h2>
+        <button id="btn-paste-close" class="chip-btn" type="button">Abbrechen</button>
+      </div>
+      <p class="modal-desc">
+        Füge hier den kopierten Text einer UltraStar-.txt-Datei (z. B. von USDB) ein. Der Song wird dauerhaft offline gespeichert.
+      </p>
+      <textarea
+        id="paste-textarea"
+        class="paste-textarea"
+        placeholder="#TITLE:Mein Song&#10;#ARTIST:Interpret&#10;#BPM:180&#10;#GAP:500&#10;: 0 4 0 Text…"
+        spellcheck="false"
+      ></textarea>
+      <div class="modal-thumb-actions">
+        <button id="btn-paste-save" class="btn-primary full-width" type="button">
+          Song prüfen &amp; speichern
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

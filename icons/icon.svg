@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#000000"/>
+  <rect x="14" y="14" width="484" height="484" rx="98" fill="#0E0E0E" stroke="#1F1F1F" stroke-width="4"/>
+  <!-- Subtle vocal register ring -->
+  <circle cx="256" cy="256" r="168" fill="none" stroke="#1F1F1F" stroke-width="6"/>
+  <path d="M 116 320 A 168 168 0 0 1 256 88" fill="none" stroke="#10B981" stroke-width="10" stroke-linecap="round"/>
+  <path d="M 256 88 A 168 168 0 0 1 396 320" fill="none" stroke="#06B6D4" stroke-width="10" stroke-linecap="round"/>
+  <!-- Clean vocal waveform bars -->
+  <rect x="146" y="232" width="22" height="64" rx="11" fill="#10B981"/>
+  <rect x="188" y="190" width="22" height="140" rx="11" fill="#10B981"/>
+  <rect x="230" y="146" width="22" height="212" rx="11" fill="#10B981"/>
+  <rect x="272" y="170" width="22" height="168" rx="11" fill="#06B6D4"/>
+  <rect x="314" y="206" width="22" height="104" rx="11" fill="#06B6D4"/>
+  <rect x="356" y="238" width="22" height="48" rx="11" fill="#06B6D4"/>
+  <!-- Pitch target dot -->
+  <circle cx="256" cy="392" r="12" fill="#10B981"/>
+</svg>
