@@ -4,6 +4,9 @@ function clamp(value, min, max) {
   return value < min ? min : value > max ? max : value;
 }
 
+const MIN_VOCAL_HZ = 75;   // ca. D2 – strenger Hochpass gegen Plosivlaute (b, d, p)
+const MAX_VOCAL_HZ = 1100; // ca. C#6
+
 class VocalDspProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -14,8 +17,8 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.effSr = sampleRate / this.decFactor;
     this.decSize = Math.floor(this.windowSize / this.decFactor);
     this.yinWindow = Math.min(512, Math.floor(this.decSize * 0.5));
-    this.minTau = Math.max(4, Math.floor(this.effSr / 1100));
-    this.maxTau = Math.min(this.decSize - this.yinWindow - 2, Math.ceil(this.effSr / 65));
+    this.minTau = Math.max(4, Math.floor(this.effSr / MAX_VOCAL_HZ));
+    this.maxTau = Math.min(this.decSize - this.yinWindow - 2, Math.ceil(this.effSr / MIN_VOCAL_HZ));
 
     // Ringpuffer & Arbeits-Arrays vorab allokieren
     this.ring = new Float32Array(this.windowSize);
@@ -33,17 +36,22 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.candVal = new Float32Array(this.maxCandidates);
     this.candF0 = new Float32Array(this.maxCandidates);
 
-    this.noiseFloorDb = -42.0;
+    // Leicht abgesenktes RMS-Gate für weiche Konsonanten (m, n, l, r, w, v)
+    this.noiseFloorDb = -46.0;
 
-    // 5-Frame-Medianfilter, Kontinuitäts-Tracking & 60-ms-Konsonanten-Onset-Filter
-    this.f0Buf = new Float64Array(5);
-    this.f0Sort = new Float64Array(5);
+    // 3-Frame-Medianfilter (nur gültige Frequenzen), Kontinuitäts-Tracking, 25-ms-Onset & Spike-Rejector
+    this.f0Buf = new Float64Array(3);
+    this.f0Sort = new Float64Array(3);
     this.f0WriteIdx = 0;
+    this.medianCount = 0;
     this.voicedStreak = 0;
     this.prevVoicedF0 = 0;
+    this.lastAcceptedF0 = 0;
     this.unvoicedGapFrames = 0;
     this.onsetTimeSec = -1;
     this.onsetRefF0 = 0;
+    this.pendingJumpF0 = 0;
+    this.pendingJumpCount = 0;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -61,18 +69,43 @@ class VocalDspProcessor extends AudioWorkletProcessor {
   resetTrackingState() {
     this.voicedStreak = 0;
     this.prevVoicedF0 = 0;
+    this.lastAcceptedF0 = 0;
     this.unvoicedGapFrames = 0;
     this.onsetTimeSec = -1;
     this.onsetRefF0 = 0;
+    this.pendingJumpF0 = 0;
+    this.pendingJumpCount = 0;
     this.f0WriteIdx = 0;
+    this.medianCount = 0;
     this.samplesSinceHop = 0;
     this.filledSamples = 0;
     this.ringWriteIdx = 0;
     this.ring.fill(0);
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       this.f0Buf[i] = 0;
       this.f0Sort[i] = 0;
     }
+  }
+
+  medianOfLastFrames() {
+    const n = this.medianCount;
+    if (n <= 0) return 0;
+    for (let i = 0; i < n; i += 1) {
+      const idx = (this.f0WriteIdx - 1 - i + 3) % 3;
+      this.f0Sort[i] = this.f0Buf[idx];
+    }
+    for (let i = 1; i < n; i += 1) {
+      const key = this.f0Sort[i];
+      let j = i - 1;
+      while (j >= 0 && this.f0Sort[j] > key) {
+        this.f0Sort[j + 1] = this.f0Sort[j];
+        j -= 1;
+      }
+      this.f0Sort[j + 1] = key;
+    }
+    if (n === 1) return this.f0Sort[0];
+    if (n === 2) return 0.5 * (this.f0Sort[0] + this.f0Sort[1]);
+    return this.f0Sort[1];
   }
 
   process(inputs) {
@@ -99,41 +132,40 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     return true;
   }
 
-  medianOfLastFrames(count) {
-    const n = count < 5 ? count : 5;
-    for (let i = 0; i < n; i += 1) {
-      const idx = (this.f0WriteIdx - 1 - i + 5) % 5;
-      this.f0Sort[i] = this.f0Buf[idx];
-    }
-    for (let i = 1; i < n; i += 1) {
-      const key = this.f0Sort[i];
-      let j = i - 1;
-      while (j >= 0 && this.f0Sort[j] > key) {
-        this.f0Sort[j + 1] = this.f0Sort[j];
-        j -= 1;
-      }
-      this.f0Sort[j + 1] = key;
-    }
-    if ((n & 1) === 1) {
-      return this.f0Sort[n >> 1];
-    }
-    const hi = n >> 1;
-    return 0.5 * (this.f0Sort[hi - 1] + this.f0Sort[hi]);
-  }
-
   emitUnvoiced(rms, dbfs, clarity) {
     this.voicedStreak = 0;
     this.unvoicedGapFrames += 1;
-    if (this.unvoicedGapFrames >= 3) {
+    // Kurze Konsonantenlücken (< 5 Frames ≈ 100 ms) behalten Kontinuität; längere Pausen setzen zurück
+    if (this.unvoicedGapFrames >= 5) {
       this.prevVoicedF0 = 0;
+      this.lastAcceptedF0 = 0;
+      this.medianCount = 0;
+      this.f0WriteIdx = 0;
+      this.pendingJumpF0 = 0;
+      this.pendingJumpCount = 0;
       this.onsetTimeSec = -1;
       this.onsetRefF0 = 0;
     }
     this.port.postMessage({
       voiced: false,
-      f0: 0,
-      midi: 0,
-      nearestMidi: 0,
+      f0: null,
+      midi: null,
+      nearestMidi: null,
+      cents: 0,
+      clarity,
+      rms,
+      dbfs,
+      timestamp: currentTime
+    });
+  }
+
+  emitSpikeSuppressed(rms, dbfs, clarity) {
+    // 1-Frame-Ausreißer ignorieren, ohne gültige Gesangs-Historie zu löschen
+    this.port.postMessage({
+      voiced: false,
+      f0: null,
+      midi: null,
+      nearestMidi: null,
       cents: 0,
       clarity,
       rms,
@@ -171,49 +203,89 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     }
 
     const yinResult = this.detectPitchYin();
-    if (!yinResult.voiced) {
+    if (
+      !yinResult.voiced ||
+      !Number.isFinite(yinResult.f0) ||
+      yinResult.f0 < MIN_VOCAL_HZ ||
+      yinResult.f0 > MAX_VOCAL_HZ
+    ) {
       this.emitUnvoiced(rms, dbfs, yinResult.clarity);
       return;
     }
 
-    // 60-ms-Konsonanten-Onset-Filter:
-    // Ignoriere in den ersten 60 ms nach einem Stimmeinsatz abrupte Sprünge >= 7 Halbtöne nach unten bei Klarheit < 0.88
-    if (this.voicedStreak === 0) {
-      if (yinResult.clarity < 0.88 && yinResult.f0 < 115) {
+    let candidateF0 = yinResult.f0;
+
+    // 25-ms-Konsonanten-Onset-Filter (Schwellenwert 0.78 für laufenden Gesang)
+    if (this.voicedStreak === 0 && this.unvoicedGapFrames >= 5) {
+      if (yinResult.clarity < 0.78 && candidateF0 < 115) {
         this.emitUnvoiced(rms, dbfs, yinResult.clarity);
         return;
       }
       this.onsetTimeSec = currentTime;
-      this.onsetRefF0 = yinResult.f0;
+      this.onsetRefF0 = candidateF0;
+    } else if (this.voicedStreak === 0) {
+      this.onsetTimeSec = currentTime;
+      this.onsetRefF0 = this.lastAcceptedF0 > 0 ? this.lastAcceptedF0 : candidateF0;
     } else if (this.onsetTimeSec >= 0) {
       const elapsedOnsetMs = (currentTime - this.onsetTimeSec) * 1000;
-      if (elapsedOnsetMs >= 0 && elapsedOnsetMs <= 60 && this.onsetRefF0 > 0) {
-        const dropSemi = 12 * Math.log2(this.onsetRefF0 / yinResult.f0);
-        if (dropSemi >= 7.0 && yinResult.clarity < 0.88) {
-          this.port.postMessage({
-            voiced: false,
-            f0: 0,
-            midi: 0,
-            nearestMidi: 0,
-            cents: 0,
-            clarity: yinResult.clarity,
-            rms,
-            dbfs,
-            timestamp: currentTime
-          });
+      if (elapsedOnsetMs >= 0 && elapsedOnsetMs <= 25 && this.onsetRefF0 > 0) {
+        const dropSemi = 12 * Math.log2(this.onsetRefF0 / candidateF0);
+        if (dropSemi >= 7.0 && yinResult.clarity < 0.78) {
+          this.emitSpikeSuppressed(rms, dbfs, yinResult.clarity);
           return;
         }
       }
     }
 
-    // 5-Frame-Medianfilter gegen Oktavsprünge und einzelne Ausreißer
-    this.f0Buf[this.f0WriteIdx] = yinResult.f0;
-    this.f0WriteIdx = (this.f0WriteIdx + 1) % 5;
+    // Spike-Rejector: Sprünge > ±7 Halbtöne erst nach 2 aufeinanderfolgenden Frames bestätigen
+    if (this.lastAcceptedF0 > 0) {
+      const jumpSemi = Math.abs(12 * Math.log2(candidateF0 / this.lastAcceptedF0));
+      if (jumpSemi > 7.0) {
+        const matchesPending =
+          this.pendingJumpF0 > 0 &&
+          Math.abs(12 * Math.log2(candidateF0 / this.pendingJumpF0)) <= 3.0;
+
+        if (matchesPending) {
+          this.pendingJumpCount += 1;
+          this.pendingJumpF0 = candidateF0;
+          if (this.pendingJumpCount < 2) {
+            this.emitSpikeSuppressed(rms, dbfs, yinResult.clarity);
+            return;
+          }
+          // Echter Oktav-/Registersprung nach 2 Frames bestätigt -> Median sauber neu starten
+          this.pendingJumpCount = 0;
+          this.pendingJumpF0 = 0;
+          this.medianCount = 0;
+          this.f0WriteIdx = 0;
+        } else {
+          this.pendingJumpF0 = candidateF0;
+          this.pendingJumpCount = 1;
+          this.emitSpikeSuppressed(rms, dbfs, yinResult.clarity);
+          return;
+        }
+      } else {
+        this.pendingJumpCount = 0;
+        this.pendingJumpF0 = 0;
+      }
+    }
+
+    // 3-Frame-Medianfilter ausschließlich mit gültigen Frequenzen füttern
+    this.f0Buf[this.f0WriteIdx] = candidateF0;
+    this.f0WriteIdx = (this.f0WriteIdx + 1) % 3;
+    if (this.medianCount < 3) {
+      this.medianCount += 1;
+    }
     this.voicedStreak += 1;
     this.unvoicedGapFrames = 0;
 
-    const smoothF0 = this.medianOfLastFrames(this.voicedStreak);
+    const smoothF0 = this.medianOfLastFrames();
+    if (!Number.isFinite(smoothF0) || smoothF0 < MIN_VOCAL_HZ || smoothF0 > MAX_VOCAL_HZ) {
+      this.emitUnvoiced(rms, dbfs, yinResult.clarity);
+      return;
+    }
+
     this.prevVoicedF0 = smoothF0;
+    this.lastAcceptedF0 = smoothF0;
 
     const midi = 69 + 12 * Math.log2(smoothF0 / 440);
     const nearestMidi = Math.round(midi);
@@ -273,7 +345,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
 
     let candCount = 0;
     for (let tau = minTau + 1; tau < maxTau; tau += 1) {
-      if (diff[tau] < 0.26 && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
+      if (diff[tau] < 0.28 && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
         while (tau + 1 < maxTau && diff[tau + 1] <= diff[tau]) {
           tau += 1;
         }
@@ -291,7 +363,12 @@ class VocalDspProcessor extends AudioWorkletProcessor {
           }
         }
         const f0 = this.effSr / betterTau;
-        if (Number.isFinite(f0) && f0 >= 65 && f0 <= 1100 && candCount < this.maxCandidates) {
+        if (
+          Number.isFinite(f0) &&
+          f0 >= MIN_VOCAL_HZ &&
+          f0 <= MAX_VOCAL_HZ &&
+          candCount < this.maxCandidates
+        ) {
           this.candTau[candCount] = tau;
           this.candVal[candCount] = diff[tau];
           this.candF0[candCount] = f0;
@@ -310,7 +387,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
         }
       }
       const f0 = this.effSr / globalTau;
-      if (minVal < 0.26 && Number.isFinite(f0) && f0 >= 65 && f0 <= 1100) {
+      if (minVal < 0.28 && Number.isFinite(f0) && f0 >= MIN_VOCAL_HZ && f0 <= MAX_VOCAL_HZ) {
         this.candTau[0] = globalTau;
         this.candVal[0] = minVal;
         this.candF0[0] = f0;
@@ -319,10 +396,10 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     }
 
     if (candCount === 0) {
-      return { voiced: false, f0: 0, clarity: 0 };
+      return { voiced: false, f0: null, clarity: 0 };
     }
 
-    const hasHistory = this.prevVoicedF0 > 0 && this.unvoicedGapFrames < 3;
+    const hasHistory = this.prevVoicedF0 > 0 && this.unvoicedGapFrames < 5;
     let bestIdx = 0;
     let bestCost = Infinity;
 
@@ -337,7 +414,7 @@ class VocalDspProcessor extends AudioWorkletProcessor {
         if (j === i) continue;
         const ratio = this.candF0[j] / f0;
         const mult = Math.round(ratio);
-        if (mult >= 2 && mult <= 8 && Math.abs(ratio - mult) <= 0.045 * mult && this.candVal[j] < 0.07) {
+        if (mult >= 2 && mult <= 8 && Math.abs(ratio - mult) <= 0.045 * mult && this.candVal[j] < 0.08) {
           isSubharmonicEcho = true;
           break;
         }
@@ -348,9 +425,9 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       } else if (hasHistory) {
         const distSemi = Math.abs(12 * Math.log2(f0 / this.prevVoicedF0));
         if (distSemi <= 5.0) {
-          cost -= 0.11 * (1 - distSemi / 5.0);
+          cost -= 0.12 * (1 - distSemi / 5.0);
         } else if (Math.abs(distSemi - 12.0) <= 1.3) {
-          cost += 0.15;
+          cost += 0.16;
         } else {
           cost += 0.05;
         }
@@ -368,8 +445,14 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     const chosenF0 = this.candF0[bestIdx];
     const clarity = clamp(1 - chosenVal, 0, 1);
 
-    if (clarity < 0.78 || !Number.isFinite(chosenF0)) {
-      return { voiced: false, f0: 0, clarity };
+    const minClarity = hasHistory ? 0.74 : 0.78;
+    if (
+      clarity < minClarity ||
+      !Number.isFinite(chosenF0) ||
+      chosenF0 < MIN_VOCAL_HZ ||
+      chosenF0 > MAX_VOCAL_HZ
+    ) {
+      return { voiced: false, f0: null, clarity };
     }
 
     return { voiced: true, f0: chosenF0, clarity };

@@ -68,6 +68,81 @@ export function classifyVocalZone(midi, profile) {
   return { zone: 'high', label: 'Hoher Bereich' };
 }
 
+export function buildPitchRenderModel(pitchTrail, now, windowMs = 5500, emaAlpha = 0.35) {
+  const segments = [];
+  const bridges = [];
+  let currentSeg = [];
+  let prevVoiced = null;
+  let prevRendered = null;
+  let emaMidi = null;
+  let sawGap = false;
+
+  for (const pt of pitchTrail) {
+    if (pt.break) {
+      sawGap = true;
+      continue;
+    }
+    if (!Number.isFinite(pt.midi)) continue;
+    const age = now - pt.ts;
+    if (age > windowMs + 250) continue;
+
+    if (!prevVoiced) {
+      emaMidi = pt.midi;
+      const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
+      currentSeg.push(point);
+      prevVoiced = pt;
+      prevRendered = point;
+      sawGap = false;
+      continue;
+    }
+
+    const dt = pt.ts - prevVoiced.ts;
+    const dSemi = Math.abs(pt.midi - prevVoiced.midi);
+    const isHardBreak = dt > 110 || dSemi > 6.0 || (sawGap && dSemi > 4.0);
+
+    if (isHardBreak) {
+      if (currentSeg.length > 0) {
+        segments.push(currentSeg);
+        currentSeg = [];
+      }
+      emaMidi = pt.midi;
+      const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
+      currentSeg.push(point);
+      prevVoiced = pt;
+      prevRendered = point;
+      sawGap = false;
+      continue;
+    }
+
+    // Gültige Fortsetzung oder kurze Konsonanten-Lücke (<= 110 ms & <= 4 Halbtöne)
+    emaMidi = emaMidi + emaAlpha * (pt.midi - emaMidi);
+    const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
+
+    if (sawGap) {
+      if (currentSeg.length > 0) {
+        segments.push(currentSeg);
+        currentSeg = [];
+      }
+      if (prevRendered) {
+        bridges.push({ from: prevRendered, to: point });
+      }
+      currentSeg.push(point);
+    } else {
+      currentSeg.push(point);
+    }
+
+    prevVoiced = pt;
+    prevRendered = point;
+    sawGap = false;
+  }
+
+  if (currentSeg.length > 0) {
+    segments.push(currentSeg);
+  }
+
+  return { segments, bridges, latestRendered: prevRendered };
+}
+
 export function parseLrcLyrics(syncedLyrics = '', plainLyrics = '') {
   const syncedText = typeof syncedLyrics === 'string' ? syncedLyrics.trim() : '';
   if (syncedText) {
@@ -1270,77 +1345,81 @@ function initApp() {
       }
     }
 
-    // Live-Pitch-Kurve (letzte 5.5 Sekunden scrollen nach links)
+    // Live-Pitch-Kurve mit EMA-Glättung, Konsonanten-Überbrückung (<=110 ms & <=4 st) und harten moveTo-Sprüngen
     const windowMs = 5500;
     const rightMargin = w * 0.86;
-    const segments = [];
-    let currentSeg = [];
+    const { segments, bridges, latestRendered } = buildPitchRenderModel(state.pitchTrail, now, windowMs, 0.35);
 
-    for (const pt of state.pitchTrail) {
-      if (pt.break) {
-        if (currentSeg.length > 0) {
-          segments.push(currentSeg);
-          currentSeg = [];
-        }
-        continue;
+    const toCanvasPt = (pt) => ({
+      x: rightMargin - ((now - pt.ts) / windowMs) * rightMargin,
+      y: midiToCanvasY(pt.midi, h, minMidi, maxMidi),
+      zone: pt.zone,
+      inHoldBand: pt.inHoldBand
+    });
+
+    const pickColor = (pt) => {
+      if (state.drillMode === 'hold') {
+        return pt.inHoldBand ? '#10B981' : '#F59E0B';
       }
-      const age = now - pt.ts;
-      if (age > windowMs + 200) continue;
-      const x = rightMargin - (age / windowMs) * rightMargin;
-      const y = midiToCanvasY(pt.midi, h, minMidi, maxMidi);
-      currentSeg.push({ x, y, zone: pt.zone, inHoldBand: pt.inHoldBand });
-    }
-    if (currentSeg.length > 0) segments.push(currentSeg);
+      if (pt.zone === 'high') return '#06B6D4';
+      if (pt.zone === 'passaggio') return '#F59E0B';
+      return '#10B981';
+    };
 
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 3.2 * dpr;
 
+    // Kurze Konsonanten-Lücken (<= 110 ms & <= 4 Halbtöne) dünner & leicht transparent überbrücken
+    if (bridges.length > 0) {
+      ctx.save();
+      ctx.lineWidth = 2.0 * dpr;
+      ctx.globalAlpha = 0.5;
+      for (const b of bridges) {
+        const p1 = toCanvasPt(b.from);
+        const p2 = toCanvasPt(b.to);
+        ctx.strokeStyle = pickColor(b.to);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Stabile Gesangs-Segmente: bei Pausen >110 ms oder Sprüngen >6 st immer neues Segment mit moveTo()
+    ctx.lineWidth = 3.2 * dpr;
     for (const seg of segments) {
       if (seg.length === 0) continue;
-      const lastPt = seg[seg.length - 1];
-      let color = '#10B981';
-      if (state.drillMode === 'hold') {
-        color = lastPt.inHoldBand ? '#10B981' : '#F59E0B';
-      } else if (lastPt.zone === 'high') {
-        color = '#06B6D4';
-      } else if (lastPt.zone === 'passaggio') {
-        color = '#F59E0B';
-      } else {
-        color = '#10B981';
-      }
+      const pts = seg.map(toCanvasPt);
+      const color = pickColor(pts[pts.length - 1]);
 
       ctx.strokeStyle = color;
       ctx.beginPath();
-      if (seg.length === 1) {
-        ctx.arc(seg[0].x, seg[0].y, 2 * dpr, 0, Math.PI * 2);
+      if (pts.length === 1) {
+        ctx.arc(pts[0].x, pts[0].y, 2 * dpr, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
       } else {
-        ctx.moveTo(seg[0].x, seg[0].y);
-        for (let i = 1; i < seg.length - 1; i++) {
-          const midX = (seg[i].x + seg[i + 1].x) / 2;
-          const midY = (seg[i].y + seg[i + 1].y) / 2;
-          ctx.quadraticCurveTo(seg[i].x, seg[i].y, midX, midY);
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length - 1; i++) {
+          const midX = (pts[i].x + pts[i + 1].x) / 2;
+          const midY = (pts[i].y + pts[i + 1].y) / 2;
+          ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
         }
-        const tail = seg[seg.length - 1];
+        const tail = pts[pts.length - 1];
         ctx.lineTo(tail.x, tail.y);
         ctx.stroke();
       }
     }
 
-    // Aktiver Cursor-Punkt
-    const latest = state.pitchTrail[state.pitchTrail.length - 1];
-    if (latest && !latest.break && now - latest.ts < 150) {
-      const cx = rightMargin - ((now - latest.ts) / windowMs) * rightMargin;
-      const cy = midiToCanvasY(latest.midi, h, minMidi, maxMidi);
-      const dotColor = state.drillMode === 'hold'
-        ? (latest.inHoldBand ? '#10B981' : '#F59E0B')
-        : (latest.zone === 'high' ? '#06B6D4' : latest.zone === 'passaggio' ? '#F59E0B' : '#10B981');
+    // Aktiver Cursor-Punkt auf dem geglätteten Pfad
+    if (latestRendered && now - latestRendered.ts < 150) {
+      const cPt = toCanvasPt(latestRendered);
+      const dotColor = pickColor(cPt);
 
       ctx.fillStyle = dotColor;
       ctx.beginPath();
-      ctx.arc(cx, cy, 5.5 * dpr, 0, Math.PI * 2);
+      ctx.arc(cPt.x, cPt.y, 5.5 * dpr, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.strokeStyle = '#FFFFFF';
