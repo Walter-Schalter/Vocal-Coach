@@ -38,6 +38,37 @@ import {
 
 const LS_LAST_SONG = 'vc_last_song_id';
 const LS_ONBOARDING_SKIPPED = 'vc_onboarding_skipped';
+const LS_MIC_DEVICE_ID = 'vc_mic_device_id';
+const MIC_AUTO_VALUE = 'auto';
+const BLUETOOTH_MIC_LABEL_RE = /bluetooth|headset|hands-?free|\bsco\b|earbuds|\bbuds\b|airpods/i;
+
+/** Erkennt anhand des Labels, ob ein Audio-Eingang ein Bluetooth-/Headset-Mikrofon ist. */
+export function isBluetoothMicLabel(label = '') {
+  return BLUETOOTH_MIC_LABEL_RE.test(String(label || ''));
+}
+
+/**
+ * Wählt die Mikrofon-deviceId.
+ * - storedId (≠ auto) und im Gerätelisting vorhanden → genau dieses Gerät.
+ * - Automatisch: gibt es sowohl ein Bluetooth-Headset-Mikro als auch ein internes Mikro,
+ *   wird das interne gewählt (Bluetooth bleibt im A2DP-Stereo-Modus).
+ * - Sonst null (Browser-Standard).
+ */
+export function pickPreferredMicDevice(devices = [], storedId = MIC_AUTO_VALUE) {
+  const inputs = (devices || []).filter((d) => d && d.kind === 'audioinput' && d.deviceId);
+  if (storedId && storedId !== MIC_AUTO_VALUE) {
+    const manual = inputs.find((d) => d.deviceId === storedId);
+    if (manual) return manual.deviceId;
+  }
+  const internal = inputs.filter(
+    (d) => d.deviceId !== 'default' && d.deviceId !== 'communications' && !isBluetoothMicLabel(d.label)
+  );
+  const hasBluetooth = inputs.some((d) => isBluetoothMicLabel(d.label));
+  if (hasBluetooth && internal.length > 0) {
+    return internal[0].deviceId;
+  }
+  return null;
+}
 const LRCLIB_CLIENT_HEADER = 'StimmCoach-PWA/1.0 (https://walter-schalter.github.io/Vocal-Coach/)';
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -1048,31 +1079,91 @@ function initApp() {
     if (dom.wakeLockIndicator) dom.wakeLockIndicator.hidden = true;
   }
 
-  // ─── Audio-Pipeline (Strict: resume() vor getUserMedia()) ──────────────────
+  // ─── Audio-Pipeline (Strict: resume() vor getUserMedia(), nur auf Klick) ───
+
+  function getStoredMicDeviceId() {
+    try {
+      return localStorage.getItem(LS_MIC_DEVICE_ID) || MIC_AUTO_VALUE;
+    } catch {
+      return MIC_AUTO_VALUE;
+    }
+  }
+
+  async function listAudioInputs() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      return all.filter((d) => d.kind === 'audioinput');
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Öffnet den Mikrofon-Stream. WICHTIG: echoCancellation strikt false – sonst schaltet Android
+   * in den VoIP-Modus und wirft Spotify von den Bluetooth-Kopfhörern auf den Handy-Lautsprecher.
+   */
+  function openMicStream(deviceId) {
+    const audio = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false
+    };
+    if (deviceId) audio.deviceId = { exact: deviceId };
+    return navigator.mediaDevices.getUserMedia({ audio });
+  }
+
+  async function acquireMicStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Mikrofon-Zugriff wird in diesem Browser nicht unterstützt.');
+    }
+    const storedId = getStoredMicDeviceId();
+
+    let targetId = pickPreferredMicDevice(await listAudioInputs(), storedId);
+    let stream;
+    try {
+      stream = await openMicStream(targetId);
+    } catch (err) {
+      if (targetId && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+        targetId = null;
+        stream = await openMicStream(null);
+      } else {
+        throw err;
+      }
+    }
+
+    // Nach Berechtigung sind Geräte-Labels verfügbar → ggf. auf internes Mikrofon umschalten.
+    const devices = await listAudioInputs();
+    const activeId = stream.getAudioTracks()[0]?.getSettings?.().deviceId || null;
+    const wantedId = pickPreferredMicDevice(devices, storedId);
+    if (wantedId && wantedId !== activeId) {
+      try {
+        const better = await openMicStream(wantedId);
+        stream.getTracks().forEach((t) => t.stop());
+        stream = better;
+      } catch {
+        // Beim bereits geöffneten Stream bleiben
+      }
+    }
+
+    refreshMicDeviceList(devices);
+    return stream;
+  }
 
   async function ensureAudioPipeline() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) {
       throw new Error('Dieser Browser unterstützt keine Web Audio API.');
     }
-    if (!state.audioCtx) {
+    if (!state.audioCtx || state.audioCtx.state === 'closed') {
       state.audioCtx = new AudioCtx({ latencyHint: 'interactive' });
     }
     if (state.audioCtx.state === 'suspended') {
       await state.audioCtx.resume();
     }
 
-    if (!state.micStream) {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Mikrofon-Zugriff wird in diesem Browser nicht unterstützt.');
-      }
-      state.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: false,
-          autoGainControl: false
-        }
-      });
+    if (!state.micStream || state.micStream.getAudioTracks().every((t) => t.readyState === 'ended')) {
+      state.micStream = await acquireMicStream();
     }
 
     if (!state.workletNode) {
@@ -1090,6 +1181,81 @@ function initApp() {
     }
 
     return state.audioCtx;
+  }
+
+  /** Gibt das Mikrofon hart frei (Tracks stoppen, Worklet trennen, AudioContext schließen). */
+  function stopMicPipeline() {
+    const stream = state.micStream;
+    const ctx = state.audioCtx;
+    const node = state.workletNode;
+    const source = state.micSource;
+    const gain = state.silentGain;
+
+    state.micStream = null;
+    state.micSource = null;
+    state.workletNode = null;
+    state.silentGain = null;
+    state.audioCtx = null;
+    state.liveEmaMidi = null;
+    state.liveEmaTs = 0;
+    state.calCollecting = false;
+
+    if (stream) {
+      try {
+        stream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Ignorieren
+      }
+    }
+    if (node) {
+      try {
+        node.port.onmessage = null;
+        node.disconnect();
+      } catch {
+        // Ignorieren
+      }
+    }
+    for (const n of [source, gain]) {
+      if (n) {
+        try {
+          n.disconnect();
+        } catch {
+          // Ignorieren
+        }
+      }
+    }
+    if (ctx && ctx.state !== 'closed') {
+      ctx.close().catch(() => {});
+    }
+  }
+
+  function refreshMicDeviceList(devices) {
+    const select = dom.micDeviceSelect;
+    if (!select) return;
+    const stored = getStoredMicDeviceId();
+    const inputs = (devices || []).filter((d) => d.deviceId && d.deviceId !== 'communications');
+    const options = [
+      `<option value="${MIC_AUTO_VALUE}">Automatisch – internes Mikrofon bevorzugen</option>`
+    ];
+    inputs.forEach((d, i) => {
+      const label = d.label || `Mikrofon ${i + 1}`;
+      options.push(`<option value="${escapeHtml(d.deviceId)}">${escapeHtml(label)}</option>`);
+    });
+    if (stored !== MIC_AUTO_VALUE && !inputs.some((d) => d.deviceId === stored)) {
+      options.push(`<option value="${escapeHtml(stored)}">Gespeichertes Mikrofon (nicht verbunden)</option>`);
+    }
+    select.innerHTML = options.join('');
+    select.value = stored;
+    if (select.value !== stored) select.value = MIC_AUTO_VALUE;
+    if (dom.micDeviceHint) {
+      dom.micDeviceHint.textContent = inputs.some((d) => d.label)
+        ? '„Automatisch“ lässt Bluetooth-Kopfhörer in Stereo – dein Handy-Mikrofon nimmt auf.'
+        : 'Die Namen der Mikrofone erscheinen nach der ersten Aufnahme.';
+    }
+  }
+
+  async function initMicDeviceUI() {
+    refreshMicDeviceList(await listAudioInputs());
   }
 
   function pickRecorderMimeType() {
@@ -1265,7 +1431,7 @@ function initApp() {
       }
       if (dom.liveZoneBadge) {
         dom.liveZoneBadge.dataset.zone = 'none';
-        dom.liveZoneBadge.textContent = state.profile.calibrated ? 'Stimmpause' : 'Unkalibriert · A2–G4';
+        dom.liveZoneBadge.textContent = state.profile.calibrated ? '—' : 'Unkalibriert · A2–G4';
       }
     }
 
@@ -1446,6 +1612,7 @@ function initApp() {
       blob = new Blob(state.recordedChunks, { type: state.recordedMimeType || 'audio/webm' });
     }
     state.recordedBlob = blob && blob.size > 0 ? blob : null;
+    stopMicPipeline();
 
     const modeLabels = {
       sing: state.activeSong ? 'Song-Take' : 'Freier Take',
@@ -2330,6 +2497,7 @@ function initApp() {
     state.calActive = false;
     state.calCollecting = false;
     if (dom.calModal) dom.calModal.hidden = true;
+    stopMicPipeline();
     if (markSkipped && !state.profile.calibrated) {
       localStorage.setItem(LS_ONBOARDING_SKIPPED, '1');
     }
@@ -2599,6 +2767,7 @@ function initApp() {
     }
 
     renderSpotifyProfileUI();
+    initMicDeviceUI();
   }
 
   function renderSpotifyProfileUI() {
@@ -2936,8 +3105,37 @@ function initApp() {
       dom.geminiKeyInput?.focus();
     });
 
+    dom.micDeviceSelect?.addEventListener('change', () => {
+      const val = dom.micDeviceSelect.value || MIC_AUTO_VALUE;
+      try {
+        if (val === MIC_AUTO_VALUE) {
+          localStorage.removeItem(LS_MIC_DEVICE_ID);
+        } else {
+          localStorage.setItem(LS_MIC_DEVICE_ID, val);
+        }
+      } catch {
+        // Ignorieren
+      }
+      if (!state.isRecording) stopMicPipeline();
+      showToast('Mikrofon-Auswahl gespeichert.');
+    });
+
+    const handleAppBackgrounded = () => {
+      if (state.isRecording) {
+        stopRecordingAndEvaluate();
+      } else {
+        stopMicPipeline();
+      }
+    };
+
     window.addEventListener('resize', resizeCanvas);
-    document.addEventListener('visibilitychange', syncSpotifyPollingState);
+    window.addEventListener('pagehide', handleAppBackgrounded);
+    document.addEventListener('visibilitychange', () => {
+      syncSpotifyPollingState();
+      if (document.visibilityState === 'hidden') {
+        handleAppBackgrounded();
+      }
+    });
   }
 
   function populateGeminiModelSelect() {
