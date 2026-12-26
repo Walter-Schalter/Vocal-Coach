@@ -518,11 +518,25 @@ export async function importPlaylistPackage(input) {
   };
 }
 
+/** Löscht den Song und gibt ihn unverändert zurück (für „Rückgängig“). */
 export async function deleteSong(id) {
   const db = await openDB();
   const tx = db.transaction(['songs', 'audioBlobs'], 'readwrite');
+  const [song, audio] = await Promise.all(
+    ['songs', 'audioBlobs'].map((name) => reqToPromise(tx.objectStore(name).get(id)))
+  );
   tx.objectStore('songs').delete(id);
   tx.objectStore('audioBlobs').delete(id);
+  await txComplete(tx);
+  return { song, audio };
+}
+
+/** Schreibt einen gelöschten Song samt Zeitstempel zurück. */
+export async function restoreSong({ song, audio }) {
+  const db = await openDB();
+  const tx = db.transaction(['songs', 'audioBlobs'], 'readwrite');
+  if (song) tx.objectStore('songs').put(song);
+  if (audio) tx.objectStore('audioBlobs').put(audio);
   await txComplete(tx);
 }
 

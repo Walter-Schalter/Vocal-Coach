@@ -14,174 +14,131 @@
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div id="app-shell" class="app-shell">
     <!-- TAB 1: SINGEN (FREI, SONG MIT 1-TAP-SYNC, DRILLS) -->
     <main id="view-sing" class="view active" aria-label="Singen">
-      <h1 class="sr-only">StimmCoach Gesangstraining</h1>
-
-      <!-- Modus-Umschalter (Singen / Halteton / Slide) & aktiver Song -->
-      <div class="top-bar">
-        <div class="segmented segmented-3" role="group" aria-label="Trainings-Modus">
-          <button type="button" class="seg-btn active" data-drill-mode="sing">Singen</button>
-          <button type="button" class="seg-btn" data-drill-mode="hold">Halteton</button>
-          <button type="button" class="seg-btn" data-drill-mode="slide">Slide</button>
-        </div>
-        <div class="song-pill-wrap">
-          <span id="active-song-pill" class="song-pill">Freies Singen</span>
-          <button id="btn-clear-song" class="clear-song-btn" type="button" hidden aria-label="Song entfernen und frei singen">
-            ×
-          </button>
-        </div>
-      </div>
-
-      <!-- Optionales Drill-Zielbanner (nur bei Halteton / Slide) -->
-      <section id="drill-banner" class="drill-banner" hidden aria-live="polite">
-        <div class="drill-head">
-          <strong id="drill-title" class="drill-title">Halteton-Challenge</strong>
-          <span id="drill-metric" class="drill-metric">0,0 / 5,0 s</span>
-        </div>
-        <p id="drill-desc" class="drill-desc">
-          Halte einen beliebigen Ton 5 Sekunden lang ruhig innerhalb von ±15 Cent.
-        </p>
-        <div class="drill-progress-track">
-          <div id="drill-progress-fill" class="drill-progress-fill"></div>
-        </div>
-      </section>
-
-      <!-- Ruhiges Live-Feedback (mind. 2,5 s stabil) -->
-      <section id="live-hint-banner" class="hint-banner" data-severity="neutral" aria-live="polite">
-        <div class="hint-head">
-          <div class="hint-pills-left">
-            <span id="rec-status-pill" class="status-pill">Bereit</span>
-            <span id="spotify-sync-pill" class="status-pill status-spotify" hidden>Spotify</span>
-          </div>
-          <span id="wakelock-indicator" class="tiny-meta">Display aktiv</span>
-        </div>
-        <p id="live-hint-text" class="hint-text">
-          Tippe unten auf „Aufnehmen &amp; Singen“ – frei oder zu deiner Musik auf Kopfhörern.
-        </p>
-      </section>
-
-      <!-- Mitte: Saubere Pitch-Kurve / Ziel-Balken + Synchronisierte Lyrics -->
-      <section class="stage-area" aria-label="Tonhöhen-Anzeige und Songtext">
-        <div class="pitch-wrap">
-          <canvas id="pitch-canvas"></canvas>
-
-          <div class="telemetry-overlay" aria-hidden="true">
-            <div class="telemetry-chip">
-              <div class="telemetry-note-row">
-                <span id="live-note-badge" class="telemetry-value">–</span>
-                <span id="live-cents-badge" class="telemetry-sub">0 ct</span>
-              </div>
-              <div class="cent-meter-track">
-                <div class="cent-meter-center"></div>
-                <div id="cent-meter-dot" class="cent-meter-dot"></div>
-              </div>
-            </div>
-
-            <div class="telemetry-chip telemetry-right">
-              <span id="live-zone-badge" class="zone-badge" data-zone="none">Lage: –</span>
-              <span id="live-stability-badge" class="telemetry-sub">Stabilität: –</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Kompakte 2-Zeilen-Lyrics direkt unter dem Canvas (im Ziel-Balken-Modus) -->
-        <div id="sync-lyrics-strip" class="sync-lyrics-strip" hidden aria-live="off">
-          <div class="sync-lyrics-lines">
-            <p id="sync-lyric-current" class="sync-lyric-current">…</p>
-            <p id="sync-lyric-next" class="sync-lyric-next"></p>
-          </div>
-          <button id="btn-toggle-lyrics-drawer" class="chip-btn" type="button">Text</button>
-        </div>
-
-        <!-- 1-Tap-Sync Lyrics Panel (scrollbar) -->
-        <div id="lyrics-panel" class="lyrics-panel" hidden aria-label="Songtext zum Antippen">
-          <div class="lyrics-panel-head">
-            <span id="lyrics-sync-hint" class="tiny-meta">
-              Tippe auf die aktuelle Zeile zum Mitschreiben (1-Tap-Sync)
-            </span>
-          </div>
-          <div id="lyrics-scroll-list" class="lyrics-scroll-list"></div>
-        </div>
-      </section>
-
-      <!-- Unteres Drittel: Daumen-Zone -->
-      <section class="thumb-dock" aria-label="Aufnahme-Steuerung">
-        <div id="lyrics-controls-row" class="lyrics-controls-row" hidden>
-          <div class="lyrics-left-actions">
-            <button id="btn-lyrics-pause" class="chip-btn" type="button">Text pausieren</button>
-            <button id="btn-octave-shift" class="chip-btn" type="button" hidden>Okt: Auto</button>
-          </div>
-          <div class="nudge-group">
-            <button id="btn-nudge-back" class="chip-btn" type="button">−0,3 s</button>
-            <span id="lyrics-clock" class="timing-clock">0:00</span>
-            <button id="btn-nudge-forward" class="chip-btn" type="button">+0,3 s</button>
-          </div>
-        </div>
-
-        <div class="transport-row">
-          <button id="btn-reset-take" class="btn-secondary transport-side" type="button">
-            Reset
-          </button>
-          <button id="btn-record-toggle" class="btn-primary transport-main" type="button">
-            Aufnehmen &amp; Singen
-          </button>
-        </div>
-      </section>
-    </main>
-
-    <!-- TAB 2: SONGS (LRCLIB DIREKTSUCHE + OFFLINE-BIBLIOTHEK) -->
-    <section id="view-songs" class="view" hidden aria-label="Songs">
       <header class="view-header">
-        <div>
-          <h2>Songs</h2>
-          <p id="songs-count-text" class="view-subtitle">Dauerhaft offline in deinem Gerät</p>
+        <div class="view-heading">
+          <h1 id="sing-title" class="page-title">Singen</h1>
+          <p id="sing-subtitle" class="view-subtitle rec-only"></p>
         </div>
-        <button id="btn-free-sing" class="chip-btn" type="button">Frei singen</button>
+        <button id="btn-tune" class="icon-btn" type="button" aria-label="Anpassen" aria-expanded="false" aria-controls="tune-panel" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+        </button>
+        <div class="idle-only">
+          <button class="icon-btn" type="button" data-open-settings aria-label="Einstellungen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.8-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.8l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          </button>
+        </div>
       </header>
 
-      <div class="scroll-list songs-scroll">
-        <section id="lrclib-results-section" class="lrclib-results-section" hidden aria-label="LRCLIB Suchergebnisse">
-          <div class="lrclib-head">
-            <span id="lrclib-results-status" class="card-label">LRCLIB-Treffer</span>
-            <button id="btn-close-lrclib" class="chip-btn" type="button">Schließen</button>
+      <div class="segmented idle-only" role="group" aria-label="Übung wählen">
+        <button type="button" class="seg-btn active" data-drill-mode="sing">Song</button>
+        <button type="button" class="seg-btn" data-drill-mode="hold">Halteton</button>
+        <button type="button" class="seg-btn" data-drill-mode="slide">Slide</button>
+      </div>
+
+      <div id="song-row" class="song-row idle-only">
+        <button id="btn-pick-song" class="song-row-main" type="button">
+          <span id="active-song-title" class="song-title">Freies Singen</span>
+          <span class="song-meta"><span id="active-song-meta">Song auswählen</span><span id="spotify-sync-pill" hidden></span></span>
+        </button>
+        <button id="btn-clear-song" class="icon-btn icon-btn-plain" type="button" hidden aria-label="Song entfernen und frei singen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </div>
+
+      <!-- Fortschritt bei Halteton / Slide -->
+      <div id="drill-progress" class="progress-track rec-only" hidden>
+        <div id="drill-progress-fill" class="progress-fill"></div>
+      </div>
+
+      <section class="graph-card" aria-label="Tonhöhen-Anzeige">
+        <p id="sing-hint" class="graph-head sing-hint idle-only"></p>
+        <div class="graph-head rec-only" aria-hidden="true">
+          <span id="live-note-badge" class="live-note">–</span>
+          <span id="live-cents-badge" class="live-cents"></span>
+          <div class="cent-meter-track">
+            <div class="cent-meter-center"></div>
+            <div id="cent-meter-dot" class="cent-meter-dot"></div>
           </div>
-          <div id="lrclib-results-list" class="lrclib-results-list"></div>
-        </section>
-
-        <div id="saved-songs-label" class="section-mini-label" hidden>Gespeicherte Songs</div>
-        <div id="saved-songs-list" class="saved-songs-list" role="list"></div>
-      </div>
-
-      <!-- Daumen-Zone: Playlist-Import & Direkte In-App-Suche über LRCLIB -->
-      <div class="thumb-dock">
-        <div class="playlist-import-row">
-          <input id="playlist-file-input" type="file" accept=".json,application/json" hidden>
-          <button id="btn-import-playlist" class="btn-secondary full-width compact-btn" type="button">
-            Playlist (.json) importieren
-          </button>
         </div>
-        <form id="lrclib-search-form" class="search-row">
-          <input
-            id="lrclib-search-input"
-            class="text-input"
-            type="search"
-            placeholder="Song oder Künstler suchen…"
-            autocomplete="off"
-          >
-          <button id="btn-search-lrclib" class="btn-primary search-submit" type="submit">
-            Suchen
-          </button>
-        </form>
+        <div class="pitch-wrap"><canvas id="pitch-canvas"></canvas></div>
+      </section>
+
+      <!-- Aktuelle + nächste Zeile; Antippen öffnet den ganzen Text -->
+      <div id="sync-lyrics-strip" class="lyrics-strip" hidden>
+        <button id="btn-toggle-lyrics-drawer" class="lyrics-lines" type="button" aria-expanded="false" aria-controls="lyrics-panel">
+          <span id="sync-lyric-current" class="lyric-current"></span>
+          <span id="sync-lyric-next" class="lyric-next"></span>
+        </button>
+        <button id="btn-lyrics-pause" class="icon-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="ico-pause" d="M9 6v12M15 6v12"/><path class="ico-play" d="M8 5.5v13l10.5-6.5z"/></svg>
+        </button>
       </div>
+      <div id="lyrics-panel" class="lyrics-panel" hidden aria-label="Songtext zum Antippen">
+        <div id="lyrics-scroll-list" class="lyrics-scroll-list"></div>
+      </div>
+
+      <!-- Anpassen: Oktave und Zeit -->
+      <section id="tune-panel" class="tune-panel" hidden aria-label="Anpassen">
+        <div id="octave-row" class="tune-row">
+          <span class="tune-label">Oktave</span>
+          <div class="segmented" role="group" aria-label="Oktave">
+            <button type="button" class="seg-btn" data-octave="auto">Auto</button>
+            <button type="button" class="seg-btn" data-octave="-12">−1</button>
+            <button type="button" class="seg-btn" data-octave="0">0</button>
+            <button type="button" class="seg-btn" data-octave="12">+1</button>
+          </div>
+        </div>
+        <div class="tune-row">
+          <span class="tune-label">Zeit <span id="lyrics-clock" class="timing-clock">0:00</span></span>
+          <div class="tune-actions">
+            <button id="btn-nudge-back" class="chip-btn" type="button">−0,3 s</button>
+            <button id="btn-nudge-forward" class="chip-btn" type="button">+0,3 s</button>
+            <button id="btn-rewind" class="chip-btn" type="button">Von vorn</button>
+          </div>
+        </div>
+      </section>
+
+      <button id="btn-record-toggle" class="btn-primary btn-record" type="button">Aufnahme starten</button>
+    </main>
+
+    <!-- TAB 2: SONGS (SUCHE + OFFLINE-BIBLIOTHEK) -->
+    <section id="view-songs" class="view" hidden aria-label="Songs">
+      <header class="view-header">
+        <h2 class="page-title">Songs</h2>
+        <button class="icon-btn" type="button" data-open-settings aria-label="Einstellungen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.8-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.8l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          </button>
+      </header>
+
+      <div class="list-head">
+        <span id="songs-count-text" class="view-subtitle"></span>
+        <button id="btn-import-playlist" class="chip-btn" type="button">Playlist importieren</button>
+        <button id="btn-close-lrclib" class="chip-btn" type="button" hidden>Schließen</button>
+        <input id="playlist-file-input" type="file" accept=".json,application/json" hidden>
+      </div>
+
+      <div class="scroll-list songs-scroll">
+        <div id="lrclib-results-list" class="song-list" hidden></div>
+        <div id="saved-songs-list" class="song-list" role="list"></div>
+      </div>
+
+      <form id="lrclib-search-form" class="search-bar" role="search">
+        <input id="lrclib-search-input" type="search" enterkeyhint="search" placeholder="Song oder Künstler suchen" aria-label="Song oder Künstler suchen" autocomplete="off">
+        <button class="search-submit" type="submit" aria-label="Suchen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+        </button>
+      </form>
     </section>
 
-    <!-- TAB 3: PROFIL & KI -->
+    <!-- EINSTELLUNGEN (ZAHNRAD) -->
     <section id="view-profile" class="view" hidden aria-label="Profil und KI">
       <header class="view-header">
         <div>
-          <h2>Profil &amp; KI</h2>
+          <h2 class="page-title">Einstellungen</h2>
           <p id="profile-status-text" class="view-subtitle">Stimmumfang, Gemini-Key &amp; Verlauf</p>
         </div>
       </header>
@@ -357,27 +314,6 @@
           </p>
         </article>
 
-        <!-- Fortschritts-Historie -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Fortschritts-Historie</span>
-            <span id="history-count" class="tiny-meta">0</span>
-            <button id="btn-history-select" class="btn-secondary history-btn" type="button" hidden>Auswählen</button>
-          </div>
-          <div id="history-list" class="history-list">
-            <p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>
-          </div>
-          <button id="btn-history-more" class="btn-secondary full-width history-btn" type="button" hidden>Mehr anzeigen</button>
-          <div id="history-select-bar" class="history-select-bar" role="group" aria-label="Aufnahmen auswählen" hidden>
-            <p id="history-select-info" class="tiny-meta" role="status"></p>
-            <div class="spotify-action-row">
-              <button id="btn-history-all" class="btn-secondary history-btn" type="button">Alle</button>
-              <button id="btn-history-cancel" class="btn-secondary history-btn" type="button">Abbrechen</button>
-              <button id="btn-history-delete" class="btn-secondary history-btn btn-danger-outline" type="button" disabled>Löschen (0)</button>
-            </div>
-          </div>
-        </article>
-
         <!-- Backup -->
         <article class="card">
           <div class="card-head-row">
@@ -411,6 +347,38 @@
       </div>
     </section>
 
+    <!-- TAB 3: VERLAUF -->
+    <section id="view-history" class="view" hidden aria-label="Verlauf">
+      <header class="view-header">
+        <h2 class="page-title">Verlauf</h2>
+        <button class="icon-btn" type="button" data-open-settings aria-label="Einstellungen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.8-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.8l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          </button>
+      </header>
+      <div class="scroll-list">
+        <!-- Fortschritts-Historie -->
+        <article class="card">
+          <div class="card-head-row">
+            <span class="card-label">Fortschritts-Historie</span>
+            <span id="history-count" class="tiny-meta">0</span>
+            <button id="btn-history-select" class="btn-secondary history-btn" type="button" hidden>Auswählen</button>
+          </div>
+          <div id="history-list" class="history-list">
+            <p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>
+          </div>
+          <button id="btn-history-more" class="btn-secondary full-width history-btn" type="button" hidden>Mehr anzeigen</button>
+          <div id="history-select-bar" class="history-select-bar" role="group" aria-label="Aufnahmen auswählen" hidden>
+            <p id="history-select-info" class="tiny-meta" role="status"></p>
+            <div class="spotify-action-row">
+              <button id="btn-history-all" class="btn-secondary history-btn" type="button">Alle</button>
+              <button id="btn-history-cancel" class="btn-secondary history-btn" type="button">Abbrechen</button>
+              <button id="btn-history-delete" class="btn-secondary history-btn btn-danger-outline" type="button" disabled>Löschen (0)</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <div id="update-bar" class="update-bar" role="status" hidden>
       <span>Neue Version verfügbar</span>
       <button id="btn-update-reload" class="btn-primary compact-btn" type="button">Aktualisieren</button>
@@ -434,11 +402,11 @@
         </svg>
         <span>Songs</span>
       </button>
-      <button type="button" class="nav-btn" data-tab="profile">
+      <button type="button" class="nav-btn" data-tab="history">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2 12h3l2-6 4 12 3-8 2 4h6"/>
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7.5V12l3 2"/>
         </svg>
-        <span>Profil &amp; KI</span>
+        <span>Verlauf</span>
       </button>
     </nav>
   </div>

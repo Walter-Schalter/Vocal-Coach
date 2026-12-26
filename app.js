@@ -9,6 +9,7 @@ import {
   importBackup,
   saveSong,
   deleteSong,
+  restoreSong,
   getVoiceProfile,
   saveVoiceProfile,
   saveTakeSession,
@@ -250,18 +251,18 @@ export function findActiveTargetNote(notes, timeSec, octaveShift = 0, toleranceS
 
 export function evaluatePitchAgainstTarget(sungMidi, targetMidi) {
   if (!Number.isFinite(sungMidi) || !Number.isFinite(targetMidi)) {
-    return { centsDiff: 0, status: 'idle', color: '#06B6D4', arrow: '' };
+    return { centsDiff: 0, status: 'idle', arrow: '' };
   }
   const centsDiff = Math.round((sungMidi - targetMidi) * 100);
   const absCents = Math.abs(centsDiff);
   if (absCents <= 35) {
-    return { centsDiff, status: 'good', color: '#10B981', arrow: '' };
+    return { centsDiff, status: 'good', arrow: '' };
   }
   const arrow = centsDiff < 0 ? '↑' : '↓';
   if (absCents <= 70) {
-    return { centsDiff, status: 'warn', color: '#F59E0B', arrow };
+    return { centsDiff, status: 'warn', arrow };
   }
-  return { centsDiff, status: 'bad', color: '#EF4444', arrow };
+  return { centsDiff, status: 'bad', arrow };
 }
 
 export function findSyncLyricPair(lyrics, timeSec) {
@@ -985,6 +986,7 @@ function initApp() {
     activeSong: null,
     activeLyrics: [],
     lrclibResults: [],
+    searchOpen: false,
     sessions: [],
 
     // Audio & Recording
@@ -1036,6 +1038,7 @@ function initApp() {
     octaveShift: 0,
     octaveAuto: true,
     lyricsDrawerOpen: false,
+    tuneOpen: false,
     spotifyPoller: null,
     spotifyRateLimitText: '',
     spotifyLastTrackTitle: '',
@@ -1061,66 +1064,61 @@ function initApp() {
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
   const dom = {
+    appShell: $('#app-shell'),
     views: {
       sing: $('#view-sing'),
       songs: $('#view-songs'),
+      history: $('#view-history'),
       profile: $('#view-profile')
     },
+    settingsBtns: $$('[data-open-settings]'),
     navBtns: $$('.nav-btn[data-tab]'),
     segBtns: $$('.seg-btn[data-drill-mode]'),
-    activeSongPill: $('#active-song-pill'),
+    singTitle: $('#sing-title'),
+    singSubtitle: $('#sing-subtitle'),
+    singHint: $('#sing-hint'),
+    btnPickSong: $('#btn-pick-song'),
+    activeSongTitle: $('#active-song-title'),
+    activeSongMeta: $('#active-song-meta'),
     btnClearSong: $('#btn-clear-song'),
-
-    drillBanner: $('#drill-banner'),
-    drillTitle: $('#drill-title'),
-    drillMetric: $('#drill-metric'),
-    drillDesc: $('#drill-desc'),
-    drillProgressFill: $('#drill-progress-fill'),
-
-    liveHintBanner: $('#live-hint-banner'),
-    recStatusPill: $('#rec-status-pill'),
     spotifySyncPill: $('#spotify-sync-pill'),
-    wakeLockIndicator: $('#wakelock-indicator'),
-    liveHintText: $('#live-hint-text'),
+
+    drillProgress: $('#drill-progress'),
+    drillProgressFill: $('#drill-progress-fill'),
 
     pitchCanvas: $('#pitch-canvas'),
     liveNoteBadge: $('#live-note-badge'),
     liveCentsBadge: $('#live-cents-badge'),
     centMeterDot: $('#cent-meter-dot'),
-    liveZoneBadge: $('#live-zone-badge'),
-    liveStabilityBadge: $('#live-stability-badge'),
-
     syncLyricsStrip: $('#sync-lyrics-strip'),
     syncLyricCurrent: $('#sync-lyric-current'),
     syncLyricNext: $('#sync-lyric-next'),
     btnToggleLyricsDrawer: $('#btn-toggle-lyrics-drawer'),
 
     lyricsPanel: $('#lyrics-panel'),
-    lyricsSyncHint: $('#lyrics-sync-hint'),
     lyricsScrollList: $('#lyrics-scroll-list'),
-    lyricsControlsRow: $('#lyrics-controls-row'),
     btnLyricsPause: $('#btn-lyrics-pause'),
-    btnOctaveShift: $('#btn-octave-shift'),
+
+    btnTune: $('#btn-tune'),
+    tunePanel: $('#tune-panel'),
+    octaveRow: $('#octave-row'),
+    octaveBtns: $$('[data-octave]'),
     btnNudgeBack: $('#btn-nudge-back'),
     lyricsClock: $('#lyrics-clock'),
     btnNudgeForward: $('#btn-nudge-forward'),
+    btnRewind: $('#btn-rewind'),
 
-    btnResetTake: $('#btn-reset-take'),
     btnRecordToggle: $('#btn-record-toggle'),
 
     songsCountText: $('#songs-count-text'),
-    btnFreeSing: $('#btn-free-sing'),
-    lrclibResultsSection: $('#lrclib-results-section'),
-    lrclibResultsStatus: $('#lrclib-results-status'),
     btnCloseLrclib: $('#btn-close-lrclib'),
     lrclibResultsList: $('#lrclib-results-list'),
-    savedSongsLabel: $('#saved-songs-label'),
+    songsScroll: $('.songs-scroll'),
     savedSongsList: $('#saved-songs-list'),
     playlistFileInput: $('#playlist-file-input'),
     btnImportPlaylist: $('#btn-import-playlist'),
     lrclibSearchForm: $('#lrclib-search-form'),
     lrclibSearchInput: $('#lrclib-search-input'),
-    btnSearchLrclib: $('#btn-search-lrclib'),
 
     profileStatusText: $('#profile-status-text'),
     profileCalBadge: $('#profile-cal-badge'),
@@ -1266,10 +1264,9 @@ function initApp() {
       }
       btn.setAttribute('aria-selected', String(active));
     }
-    if (tabName === 'sing') {
-      resizeCanvas();
-    } else if (tabName === 'profile') {
+    if (tabName === 'profile') {
       renderProfileView();
+    } else if (tabName === 'history') {
       renderHistory();
     } else if (tabName === 'songs') {
       renderSavedSongs();
@@ -1283,12 +1280,8 @@ function initApp() {
     if (!('wakeLock' in navigator)) return;
     try {
       state.wakeLock = await navigator.wakeLock.request('screen');
-      if (dom.wakeLockIndicator) {
-        dom.wakeLockIndicator.hidden = false;
-      }
       state.wakeLock.addEventListener('release', () => {
         state.wakeLock = null;
-        if (dom.wakeLockIndicator) dom.wakeLockIndicator.hidden = true;
       });
     } catch {
       // Display-WakeLock optional auf Desktop/eingeschränkten Geräten
@@ -1304,7 +1297,6 @@ function initApp() {
     } catch {
       // Ignorieren
     }
-    if (dom.wakeLockIndicator) dom.wakeLockIndicator.hidden = true;
   }
 
   // ─── Audio-Pipeline (Strict: resume() vor getUserMedia(), nur auf Klick) ───
@@ -1592,26 +1584,6 @@ function initApp() {
 
   function updateLiveTelemetryUI(frame) {
     const now = performance.now();
-    const summary = state.analyzer.getSummary(now);
-    const hint = state.analyzer.getLiveBannerHint(now);
-
-    if (dom.liveHintBanner) {
-      dom.liveHintBanner.dataset.severity = hint.severity;
-    }
-    if (dom.liveHintText) {
-      if (!state.isRecording && !state.profile.calibrated) {
-        dom.liveHintText.textContent =
-          'Unkalibriert (Bariton-Standard A2–G4 aktiv). Für exakte Stimmanpassung unter „Profil & KI“ kalibrieren.';
-      } else {
-        dom.liveHintText.textContent = hint.text;
-      }
-    }
-    if (dom.liveStabilityBadge) {
-      dom.liveStabilityBadge.textContent = summary.voicedFrames > 0
-        ? `Stabilität ${formatStability(summary.stabilityPct)}`
-        : 'Stabilität –';
-    }
-
     if (frame && frame.voiced && Number.isFinite(frame.midi)) {
       const withTargets = hasTargetNotes() && state.drillMode === 'sing';
       let activeTarget = null;
@@ -1631,41 +1603,32 @@ function initApp() {
 
       let cents = activeTarget ? 0 : Math.round((frame.midi - state.displayNote) * 100);
       let arrowSuffix = '';
-      let accuracyState = Math.abs(cents) <= 35 ? 'good' : Math.abs(cents) <= 70 ? 'warn' : 'far';
+      let accuracyState = 'free';
 
       if (activeTarget) {
         const evalRes = evaluatePitchAgainstTarget(frame.midi, activeTarget.targetMidi);
         cents = evalRes.centsDiff;
         arrowSuffix = evalRes.arrow ? ` ${evalRes.arrow}` : '';
-        accuracyState = evalRes.status === 'good' ? 'good' : evalRes.status === 'warn' ? 'warn' : 'far';
+        accuracyState = evalRes.status;
       }
 
-      const sign = cents > 0 ? '+' : '';
-      const zone = classifyVocalZone(frame.midi, state.profile);
+      const sign = cents > 0 ? '+' : cents < 0 ? '−' : '';
 
       if (dom.liveNoteBadge) dom.liveNoteBadge.textContent = note;
-      if (dom.liveCentsBadge) dom.liveCentsBadge.textContent = `${sign}${cents} ct${arrowSuffix}`;
+      if (dom.liveCentsBadge) dom.liveCentsBadge.textContent = `${sign}${Math.abs(cents)} ct${arrowSuffix}`;
       if (dom.centMeterDot) {
         const clamped = Math.max(-50, Math.min(50, cents));
         const pct = 50 + clamped;
         dom.centMeterDot.style.left = `${pct}%`;
         dom.centMeterDot.dataset.accuracy = accuracyState;
       }
-      if (dom.liveZoneBadge) {
-        dom.liveZoneBadge.dataset.zone = state.profile.calibrated ? zone.zone : 'none';
-        dom.liveZoneBadge.textContent = state.profile.calibrated ? zone.label : 'Unkalibriert · A2–G4';
-      }
     } else if (!frame || now - state.lastVoicedUiTs > HOLD_MS) {
       state.displayNote = null;
-      if (dom.liveNoteBadge) dom.liveNoteBadge.textContent = '--';
-      if (dom.liveCentsBadge) dom.liveCentsBadge.textContent = '-- ct';
+      if (dom.liveNoteBadge) dom.liveNoteBadge.textContent = '–';
+      if (dom.liveCentsBadge) dom.liveCentsBadge.textContent = '';
       if (dom.centMeterDot) {
         dom.centMeterDot.style.left = '50%';
         dom.centMeterDot.dataset.accuracy = 'idle';
-      }
-      if (dom.liveZoneBadge) {
-        dom.liveZoneBadge.dataset.zone = 'none';
-        dom.liveZoneBadge.textContent = state.profile.calibrated ? '—' : 'Unkalibriert · A2–G4';
       }
     }
 
@@ -1679,82 +1642,87 @@ function initApp() {
     for (const btn of dom.segBtns) {
       const active = btn.dataset.drillMode === mode;
       btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
+      btn.setAttribute('aria-pressed', String(active));
     }
 
     state.holdDrill.reset();
     state.slideDrill.reset();
 
-    const withTargets = hasTargetNotes();
-    const hasTimedLyrics = state.activeLyrics.some((l) => Number.isFinite(l.timeSec));
-
-    if (dom.drillBanner) {
-      dom.drillBanner.hidden = mode === 'sing';
-    }
-    if (dom.syncLyricsStrip) {
-      dom.syncLyricsStrip.hidden = mode !== 'sing' || !withTargets;
-    }
-    if (dom.lyricsPanel) {
-      dom.lyricsPanel.hidden =
-        mode !== 'sing' ||
-        !state.activeSong ||
-        (withTargets && !state.lyricsDrawerOpen);
-    }
-    if (dom.lyricsControlsRow) {
-      dom.lyricsControlsRow.hidden =
-        mode !== 'sing' ||
-        !state.activeSong ||
-        (!hasTimedLyrics && !withTargets);
-    }
-    updateOctaveButtonUI();
-
-    if (mode === 'hold') {
-      if (dom.drillTitle) dom.drillTitle.textContent = 'Halteton-Challenge (5 s)';
-      if (dom.drillDesc) {
-        dom.drillDesc.textContent = 'Singe einen bequemen Ton und halte ihn 5 Sekunden ruhig innerhalb von ±15 Cent.';
-      }
-    } else if (mode === 'slide') {
-      if (dom.drillTitle) dom.drillTitle.textContent = 'Übergangs-Slide (Passaggio)';
-      if (dom.drillDesc) {
-        dom.drillDesc.textContent = state.profile.calibrated
-          ? `Gleite langsam auf „Ng“ oder „Uh“ von ${midiToNoteName(state.profile.lowMidi)} über ${midiToNoteName(state.profile.passaggioMidi)} in die Höhe.`
-          : 'Gleite langsam und ohne Bruch von einem tiefen Ton mindestens eine Oktave nach oben.';
-      }
-    }
+    updateSingLayout();
     updateDrillUI();
   }
 
   function updateDrillUI() {
+    if (state.drillMode === 'sing') return;
+    let line;
+    let st;
     if (state.drillMode === 'hold') {
-      const st = state.holdDrill.getState();
-      if (dom.drillMetric) {
-        dom.drillMetric.textContent = st.completed
-          ? `Geschafft! (${st.completions}×)`
-          : `${(st.heldMs / 1000).toFixed(1)} / 5.0 s${st.targetMidi !== null ? ` · Ziel ${st.targetNote}` : ''}${st.completions > 0 ? ` · ${st.completions}× geschafft` : ''}`;
-      }
-      if (dom.drillProgressFill) {
-        dom.drillProgressFill.style.width = `${st.progressPct}%`;
-      }
-      if (st.completed && dom.liveHintBanner && dom.liveHintText) {
-        dom.liveHintBanner.dataset.severity = 'good';
-        dom.liveHintText.textContent = `Stark! Ton${st.targetMidi !== null ? ` ${st.targetNote}` : ''} sauber 5 Sekunden ohne Absacken gehalten.`;
-      }
-    } else if (state.drillMode === 'slide') {
-      const st = state.slideDrill.getState();
-      const stageLabel = st.completed
-        ? 'Slide geschafft!'
+      st = state.holdDrill.getState();
+      const heldSec = (st.heldMs / 1000).toFixed(1).replace('.', ',');
+      line = st.completed
+        ? `Geschafft! (${st.completions}×)`
+        : st.targetMidi === null
+          ? 'Halte einen bequemen Ton 5 Sekunden'
+          : `${heldSec} von 5 s · ${st.targetNote}`;
+    } else {
+      st = state.slideDrill.getState();
+      line = st.completed
+        ? 'Geschafft! Sauberer Übergang'
         : st.reachedPassaggio
-          ? 'Weiter in die Höhe gleiten…'
+          ? 'Weiter in die Höhe gleiten'
           : st.reachedLow
-            ? 'Durch das Passaggio gleiten…'
-            : 'Unten ansetzen…';
-      if (dom.drillMetric) dom.drillMetric.textContent = stageLabel;
-      if (dom.drillProgressFill) dom.drillProgressFill.style.width = `${st.progressPct}%`;
-      if (st.completed && dom.liveHintBanner && dom.liveHintText) {
-        dom.liveHintBanner.dataset.severity = 'good';
-        dom.liveHintText.textContent = 'Sauberer Übergangs-Slide ohne Registerbruch geschafft!';
-      }
+            ? 'Langsam durch den Übergang gleiten'
+            : 'Unten ansetzen';
     }
+    if (dom.singSubtitle) dom.singSubtitle.textContent = line;
+    if (dom.drillProgressFill) {
+      dom.drillProgressFill.style.width = `${st.progressPct}%`;
+      dom.drillProgressFill.classList.toggle('is-done', st.completed);
+    }
+  }
+
+  /** Ein kurzer Satz über der Kurve, solange nicht aufgenommen wird. */
+  function idleHint() {
+    if (state.drillMode === 'hold') return 'Halte einen bequemen Ton 5 Sekunden ruhig.';
+    if (state.drillMode === 'slide') return 'Gleite auf „Uh“ langsam von tief nach hoch.';
+    if (hasTargetNotes()) return 'Triff die Balken mit deiner Stimme.';
+    if (hasTimedLyrics()) return 'Tippe nach dem Start auf die Zeile, die gerade läuft.';
+    if (!state.profile.calibrated) return 'Miss zuerst deine Stimme in den Einstellungen.';
+    return 'Sing einfach los, die Linie folgt dir.';
+  }
+
+  /** Einzige Stelle, die entscheidet, was auf „Singen“ sichtbar ist. */
+  function updateSingLayout() {
+    const song = state.drillMode === 'sing' ? state.activeSong : null;
+    const canTime = Boolean(song) && (hasTargetNotes() || hasTimedLyrics());
+    const isRunning = state.isRecording || state.lyricsPlaying || state.tuneOpen || state.lyricsDrawerOpen;
+
+    dom.appShell.classList.toggle('is-recording', state.isRecording);
+    if (dom.singTitle) {
+      dom.singTitle.textContent = !state.isRecording
+        ? 'Singen'
+        : { hold: 'Halteton', slide: 'Slide' }[state.drillMode] || song?.title || 'Freies Singen';
+    }
+    if (dom.singSubtitle && state.drillMode === 'sing') dom.singSubtitle.textContent = song?.artist || '';
+    if (dom.singHint) dom.singHint.textContent = idleHint();
+    if (dom.drillProgress) dom.drillProgress.hidden = state.drillMode === 'sing';
+
+    if (dom.btnTune) {
+      dom.btnTune.hidden = !canTime;
+      dom.btnTune.setAttribute('aria-expanded', String(state.tuneOpen));
+    }
+    if (dom.tunePanel) dom.tunePanel.hidden = !canTime || !state.tuneOpen;
+    if (dom.octaveRow) dom.octaveRow.hidden = !hasTargetNotes();
+    if (dom.syncLyricsStrip) dom.syncLyricsStrip.hidden = !song || !isRunning;
+    if (dom.lyricsPanel) dom.lyricsPanel.hidden = !song || !state.lyricsDrawerOpen;
+    dom.btnToggleLyricsDrawer?.setAttribute('aria-expanded', String(state.lyricsDrawerOpen));
+    for (const btn of dom.octaveBtns) {
+      const isOn = btn.dataset.octave === (state.octaveAuto ? 'auto' : String(state.octaveShift));
+      btn.classList.toggle('active', isOn);
+      btn.setAttribute('aria-pressed', String(isOn));
+    }
+    updateLyricsControlsUI();
+    updateSyncLyricsUI(getActiveSongClock().timeSec);
   }
 
   // ─── Recording Start / Stop / Reset ───────────────────────────────────────
@@ -1795,20 +1763,11 @@ function initApp() {
       state.isRecording = true;
       state.recStartWallMs = performance.now();
 
-      if (dom.recStatusPill) {
-        dom.recStatusPill.textContent = 'Aufnahme läuft';
-        dom.recStatusPill.classList.add('status-recording');
-      }
-      if (dom.btnRecordToggle) {
-        dom.btnRecordToggle.classList.add('is-recording');
-        dom.btnRecordToggle.textContent = 'Stopp & Auswerten · 0:00';
-      }
-      if (dom.liveHintBanner && dom.liveHintText) {
-        dom.liveHintBanner.dataset.severity = 'neutral';
-        dom.liveHintText.textContent = state.activeSong
-          ? 'Aufnahme aktiv – tippe auf deine aktuelle Textzeile, um die Lyrics zu starten.'
-          : 'Aufnahme aktiv – singe frei, die Kurve zeigt dir jede Schwankung.';
-      }
+      // Ohne mitlaufende Noten braucht der Start den Text zum Antippen
+      if (state.activeSong && !hasTargetNotes() && !state.lyricsPlaying) state.lyricsDrawerOpen = true;
+      state.tuneOpen = false;
+      if (dom.btnRecordToggle) dom.btnRecordToggle.textContent = 'Stopp · 0:00';
+      updateSingLayout();
     } catch (err) {
       console.error(err);
       stopMicPipeline();
@@ -1839,18 +1798,9 @@ function initApp() {
 
   async function evaluateTake() {
     state.isRecording = false;
-    state.lyricsPlaying = false;
-    state.lyricsPaused = false;
     await releaseWakeLock();
 
-    if (dom.recStatusPill) {
-      dom.recStatusPill.textContent = 'Bereit';
-      dom.recStatusPill.classList.remove('status-recording');
-    }
-    if (dom.btnRecordToggle) {
-      dom.btnRecordToggle.classList.remove('is-recording');
-      dom.btnRecordToggle.textContent = 'Aufnehmen & Singen';
-    }
+    if (dom.btnRecordToggle) dom.btnRecordToggle.textContent = 'Aufnahme starten';
 
     const now = performance.now();
     const summary = state.analyzer.getSummary(now);
@@ -1859,6 +1809,12 @@ function initApp() {
       summary.durationSec = Math.max(1, Math.round((now - state.recStartWallMs) / 1000));
     }
     state.currentTakeSummary = summary;
+    state.pitchTrail = [];
+    state.lyricsDrawerOpen = false;
+    state.tuneOpen = false;
+    rewindSong();
+    updateLiveTelemetryUI(null);
+    setDrillMode(state.drillMode);
 
     let blob = null;
     if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
@@ -1913,25 +1869,15 @@ function initApp() {
     openTakeModal(summary, modeLabels[state.drillMode] || 'Gesangs-Take');
   }
 
-  function resetCurrentTake() {
-    if (state.isRecording) {
-      showToast('Bitte stoppe zuerst die laufende Aufnahme.');
-      return;
-    }
-    state.analyzer.reset();
-    state.holdDrill.reset();
-    state.slideDrill.reset();
-    state.pitchTrail = [];
-    state.smoother.reset();
+  /** Songtext und Ziel-Töne zurück auf 0:00. */
+  function rewindSong() {
     state.lyricsPlaying = false;
     state.lyricsPaused = false;
     state.lyricsAnchorSongSec = 0;
     state.activeLyricIndex = -1;
     if (dom.lyricsClock) dom.lyricsClock.textContent = '0:00';
     renderLyricsList();
-    updateLyricsControlsUI();
-    updateLiveTelemetryUI(null);
-    showToast('Ansicht zurückgesetzt.');
+    updateSingLayout();
   }
 
   // ─── Pitch Canvas Renderer ────────────────────────────────────────────────
@@ -1944,6 +1890,7 @@ function initApp() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.round(rect.width * dpr);
     canvas.height = Math.round(rect.height * dpr);
+    drawPitchCanvas(performance.now());
   }
 
   function midiToCanvasY(midi, height, minMidi, maxMidi) {
@@ -1968,7 +1915,7 @@ function initApp() {
 
     if (state.isRecording && dom.btnRecordToggle) {
       const elapsedSec = (now - state.recStartWallMs) / 1000;
-      dom.btnRecordToggle.textContent = `Stopp & Auswerten · ${formatClock(elapsedSec)}`;
+      dom.btnRecordToggle.textContent = `Stopp · ${formatClock(elapsedSec)}`;
     }
 
     const clock = getActiveSongClock(now);
@@ -1984,12 +1931,37 @@ function initApp() {
     state.rafId = requestAnimationFrame(renderLoop);
   }
 
+  /** Farben stehen nur in styles.css; das Canvas liest sie einmal von dort (immer #rrggbb). */
+  let canvasColors = null;
+  function getCanvasColors() {
+    if (!canvasColors) {
+      const css = getComputedStyle(document.documentElement);
+      const read = (name) => css.getPropertyValue(`--${name}`).trim();
+      canvasColors = {
+        accent: read('accent'),
+        low: read('accent-deep'),
+        passaggio: read('accent'),
+        high: read('accent-light'),
+        idle: read('accent'),
+        good: read('good'),
+        warn: read('warn'),
+        bad: read('bad'),
+        ink: read('ink'),
+        label: read('ink-3'),
+        bar: read('surface-4'),
+        barPast: read('surface-3')
+      };
+    }
+    return canvasColors;
+  }
+
   function drawPitchCanvas(now, clock = getActiveSongClock(now)) {
     const canvas = dom.pitchCanvas;
     if (!canvas || state.activeTab !== 'sing') return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const col = getCanvasColors();
     const w = canvas.width;
     const h = canvas.height;
     if (w === 0 || h === 0) return;
@@ -2035,15 +2007,13 @@ function initApp() {
     const minMidi = state.viewportMinMidi;
     const maxMidi = state.viewportMaxMidi;
 
-    // Pure OLED black
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
+    ctx.clearRect(0, 0, w, h);
 
     // Subtile Passaggio-Zone (wenn kalibriert)
     if (state.profile.calibrated && Number.isFinite(state.profile.passaggioMidi)) {
       const yTop = midiToCanvasY(state.profile.passaggioMidi + 2, h, minMidi, maxMidi);
       const yBottom = midiToCanvasY(state.profile.passaggioMidi - 2, h, minMidi, maxMidi);
-      ctx.fillStyle = 'rgba(6, 182, 212, 0.06)';
+      ctx.fillStyle = `${col.accent}0d`;
       ctx.fillRect(0, yTop, w, Math.max(2, yBottom - yTop));
     }
 
@@ -2051,25 +2021,28 @@ function initApp() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const startInt = Math.floor(minMidi);
     const endInt = Math.ceil(maxMidi);
-    ctx.font = `${Math.round(10 * dpr)}px system-ui, sans-serif`;
+    ctx.font = `600 ${Math.round(11 * dpr)}px system-ui, sans-serif`;
     ctx.textBaseline = 'middle';
 
-    for (let m = startInt; m <= endInt; m++) {
-      const y = midiToCanvasY(m, h, minMidi, maxMidi);
-      const pitchClass = ((m % 12) + 12) % 12;
-      const isC = pitchClass === 0;
-      const isNatural = [0, 2, 4, 5, 7, 9, 11].includes(pitchClass);
+    // Notennamen dort, wo keine Linie läuft: frei rechts vom Punkt, mit Ziel-Balken links
+    const labelX = withTargets ? 18 * dpr : w - 36 * dpr;
 
-      ctx.strokeStyle = isC ? '#27272A' : isNatural ? '#161618' : '#0E0E10';
-      ctx.lineWidth = isC ? 1.5 * dpr : 1 * dpr;
+    for (let m = startInt; m <= endInt; m++) {
+      const pitchClass = ((m % 12) + 12) % 12;
+      if (![0, 2, 4, 5, 7, 9, 11].includes(pitchClass)) continue;
+      const y = midiToCanvasY(m, h, minMidi, maxMidi);
+      const hasLabel = (pitchClass === 0 || pitchClass === 7) && y > 10 * dpr && y < h - 10 * dpr;
+
+      ctx.strokeStyle = `${col.ink}${pitchClass === 0 ? '24' : '0f'}`;
+      ctx.lineWidth = 1 * dpr;
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
+      ctx.moveTo(hasLabel && withTargets ? 42 * dpr : 0, y);
+      ctx.lineTo(hasLabel && !withTargets ? w - 44 * dpr : w, y);
       ctx.stroke();
 
-      if (isC || pitchClass === 7) {
-        ctx.fillStyle = '#52525B';
-        ctx.fillText(midiToNoteName(m), 8 * dpr, y);
+      if (hasLabel) {
+        ctx.fillStyle = col.label;
+        ctx.fillText(midiToNoteName(m), labelX, y);
       }
     }
 
@@ -2081,10 +2054,10 @@ function initApp() {
         const yBandBot = midiToCanvasY(st.targetMidi - 0.15, h, minMidi, maxMidi);
         const yCenter = midiToCanvasY(st.targetMidi, h, minMidi, maxMidi);
 
-        ctx.fillStyle = st.inRange ? 'rgba(16, 185, 129, 0.16)' : 'rgba(245, 158, 11, 0.12)';
+        ctx.fillStyle = `${st.inRange ? col.good : col.warn}26`;
         ctx.fillRect(0, yBandTop, w, Math.max(4 * dpr, yBandBot - yBandTop));
 
-        ctx.strokeStyle = st.inRange ? '#10B981' : '#F59E0B';
+        ctx.strokeStyle = st.inRange ? col.good : col.warn;
         ctx.lineWidth = 1.5 * dpr;
         ctx.setLineDash([6 * dpr, 6 * dpr]);
         ctx.beginPath();
@@ -2119,54 +2092,38 @@ function initApp() {
         const isCurrentNote = songTime >= startSec - 0.08 && songTime <= endSec + 0.08;
         const isPast = endSec < songTime - 0.08;
 
-        let fillCol = 'rgba(24, 34, 38, 0.92)';
-        let strokeCol = '#2E3A40';
-
-        if (isPast) {
-          fillCol = 'rgba(20, 20, 22, 0.75)';
-          strokeCol = '#27272A';
-        } else if (isCurrentNote) {
-          if (isLiveVoice) {
-            liveTargetEval = evaluatePitchAgainstTarget(state.latestPitch.midi, targetMidi);
-            fillCol = liveTargetEval.status === 'good'
-              ? 'rgba(16, 185, 129, 0.28)'
-              : liveTargetEval.status === 'warn'
-                ? 'rgba(245, 158, 11, 0.24)'
-                : 'rgba(239, 68, 68, 0.24)';
-            strokeCol = liveTargetEval.color;
-          } else {
-            fillCol = 'rgba(6, 182, 212, 0.22)';
-            strokeCol = '#06B6D4';
-          }
+        let fillCol = isPast ? col.barPast : col.bar;
+        if (isCurrentNote) {
+          if (isLiveVoice) liveTargetEval = evaluatePitchAgainstTarget(state.latestPitch.midi, targetMidi);
+          const noteCol = isLiveVoice ? col[liveTargetEval.status] : col.accent;
+          fillCol = `${noteCol}40`;
+          ctx.strokeStyle = noteCol;
         }
 
         ctx.fillStyle = fillCol;
-        fillRoundedRect(ctx, x1, yTop, barW, barH, 4 * dpr);
-        ctx.strokeStyle = strokeCol;
-        ctx.lineWidth = isCurrentNote ? 2 * dpr : 1.2 * dpr;
-        ctx.stroke();
+        fillRoundedRect(ctx, x1, yTop, barW, barH, 6 * dpr);
+        if (isCurrentNote) {
+          ctx.lineWidth = 1.5 * dpr;
+          ctx.stroke();
+        }
 
-        if (barW > 24 * dpr) {
-          ctx.fillStyle = isCurrentNote ? '#F5F5F5' : '#A3A3A3';
-          ctx.font = `600 ${Math.round(9.5 * dpr)}px system-ui, sans-serif`;
-          ctx.fillText(midiToNoteName(targetMidi), Math.max(4 * dpr, x1 + 6 * dpr), yCenter);
+        if (barW > 24 * dpr && barH > 14 * dpr) {
+          ctx.fillStyle = isPast ? col.label : col.ink;
+          ctx.font = `600 ${Math.round(11 * dpr)}px system-ui, sans-serif`;
+          ctx.fillText(midiToNoteName(targetMidi), x1 + 7 * dpr, yCenter);
         }
       }
 
       // Vertikale "Jetzt"-Linie bei 25 % Breite
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-      ctx.lineWidth = 1.5 * dpr;
+      ctx.strokeStyle = `${col.ink}40`;
+      ctx.lineWidth = 1 * dpr;
       ctx.beginPath();
       ctx.moveTo(nowX, 0);
       ctx.lineTo(nowX, h);
       ctx.stroke();
-
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
-      ctx.font = `600 ${Math.round(9.5 * dpr)}px system-ui, sans-serif`;
-      ctx.fillText('Jetzt', nowX + 5 * dpr, h - 10 * dpr);
     }
 
-    // Live-Pitch-Kurve: geglättet wie die Live-Anzeige (PitchSmoother), abgerundete Leuchtspur (lineWidth = 4) + Bezier-Glättung
+    // Live-Pitch-Kurve: geglättet wie die Live-Anzeige (PitchSmoother), abgerundete Linie + Bezier-Glättung
     const trailWindowMs = withTargets ? pastSec * 1000 : 5500;
     const rightMargin = withTargets ? nowX : w * 0.86;
     const { segments, bridges, latestRendered } = buildPitchRenderModel(
@@ -2199,17 +2156,12 @@ function initApp() {
           state.octaveShift,
           0.1
         );
-        if (activeTarget) {
-          return evaluatePitchAgainstTarget(pt.midi, activeTarget.targetMidi).color;
-        }
-        return '#06B6D4';
+        return activeTarget
+          ? col[evaluatePitchAgainstTarget(pt.midi, activeTarget.targetMidi).status]
+          : col.accent;
       }
-      if (state.drillMode === 'hold') {
-        return pt.inHoldBand ? '#10B981' : '#F59E0B';
-      }
-      if (pt.zone === 'high') return '#06B6D4';
-      if (pt.zone === 'passaggio') return '#F59E0B';
-      return '#10B981';
+      if (state.drillMode === 'hold') return pt.inHoldBand ? col.good : col.warn;
+      return col[pt.zone] || col.accent;
     };
 
     ctx.lineCap = 'round';
@@ -2232,7 +2184,7 @@ function initApp() {
       ctx.restore();
     }
 
-    // Stabile Leuchtspur (lineWidth = 4, sanfter Glow, glatte quadratische Bezier-Übergänge)
+    // Stabile Linie mit glatten quadratischen Bezier-Übergängen
     for (const seg of segments) {
       if (seg.length === 0) continue;
       const pts = seg.map(toCanvasPt);
@@ -2242,8 +2194,6 @@ function initApp() {
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
       ctx.lineWidth = 4 * dpr;
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 10 * dpr;
       ctx.beginPath();
       if (pts.length === 1) {
         ctx.arc(pts[0].x, pts[0].y, 2.2 * dpr, 0, Math.PI * 2);
@@ -2269,20 +2219,17 @@ function initApp() {
       const dotColor = pickColor(cPt);
 
       ctx.save();
-      ctx.shadowColor = dotColor;
-      ctx.shadowBlur = 12 * dpr;
       ctx.fillStyle = dotColor;
       ctx.beginPath();
       ctx.arc(anchorX, cPt.y, 6 * dpr, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = '#FFFFFF';
+      ctx.strokeStyle = col.ink;
       ctx.lineWidth = 1.8 * dpr;
       ctx.stroke();
 
       if (withTargets && liveTargetEval && liveTargetEval.arrow) {
-        ctx.fillStyle = liveTargetEval.color;
+        ctx.fillStyle = col[liveTargetEval.status];
         ctx.font = `700 ${Math.round(14 * dpr)}px system-ui, sans-serif`;
         ctx.fillText(liveTargetEval.arrow, anchorX + 10 * dpr, cPt.y);
       }
@@ -2294,6 +2241,10 @@ function initApp() {
 
   function hasTargetNotes(song = state.activeSong) {
     return Boolean(song && Array.isArray(song.notes) && song.notes.length > 0);
+  }
+
+  function hasTimedLyrics() {
+    return state.activeLyrics.some((l) => Number.isFinite(l.timeSec));
   }
 
   function isSpotifyDrivingActiveSong() {
@@ -2323,31 +2274,23 @@ function initApp() {
     };
   }
 
-  function updateOctaveButtonUI() {
-    if (!dom.btnOctaveShift) return;
-    const show = hasTargetNotes() && state.drillMode === 'sing';
-    dom.btnOctaveShift.hidden = !show;
-    if (!show) return;
-    const st = Math.round(state.octaveShift / 12);
-    const shiftStr = st > 0 ? `+${st}` : String(st);
-    dom.btnOctaveShift.textContent = state.octaveAuto ? `Okt: Auto (${shiftStr})` : `Okt: ${shiftStr} Okt`;
-  }
-
   function updateSyncLyricsUI(songSec) {
-    const showStrip = hasTargetNotes() && state.drillMode === 'sing';
-    if (!dom.syncLyricsStrip) return;
-    dom.syncLyricsStrip.hidden = !showStrip;
-    if (!showStrip) return;
+    if (!dom.syncLyricsStrip || dom.syncLyricsStrip.hidden) return;
 
-    const pair = findSyncLyricPair(state.activeLyrics, songSec);
+    let pair = { currentText: 'Songtext', nextText: 'Tippe auf die Zeile, die gerade läuft' };
+    if (!state.activeLyrics.length) {
+      pair = { currentText: 'Kein Text hinterlegt', nextText: '' };
+    } else if (!state.lyricsDrawerOpen) {
+      const idx = Math.max(0, state.activeLyricIndex);
+      pair = hasTimedLyrics()
+        ? findSyncLyricPair(state.activeLyrics, songSec)
+        : { currentText: state.activeLyrics[idx].text, nextText: state.activeLyrics[idx + 1]?.text || '' };
+    }
     if (dom.syncLyricCurrent && dom.syncLyricCurrent.textContent !== pair.currentText) {
       dom.syncLyricCurrent.textContent = pair.currentText;
     }
     if (dom.syncLyricNext && dom.syncLyricNext.textContent !== pair.nextText) {
       dom.syncLyricNext.textContent = pair.nextText;
-    }
-    if (dom.btnToggleLyricsDrawer) {
-      dom.btnToggleLyricsDrawer.textContent = state.lyricsDrawerOpen ? 'Aus' : 'Text';
     }
   }
 
@@ -2382,6 +2325,7 @@ function initApp() {
       state.lyricsAnchorSongSec = 0;
     }
     state.lyricsDrawerOpen = false;
+    state.tuneOpen = false;
     state.activeLyricIndex = -1;
     if (dom.lyricsClock) dom.lyricsClock.textContent = '0:00';
 
@@ -2398,65 +2342,24 @@ function initApp() {
 
     updateActiveSongHeader();
     renderLyricsList();
-    updateLyricsControlsUI();
-    updateOctaveButtonUI();
-    updateSyncLyricsUI(0);
     setDrillMode(state.drillMode);
     updateLiveTelemetryUI(null);
     updateSpotifyLivePill(state.spotifyPoller?.getInterpolatedState() || {});
   }
 
   function updateActiveSongHeader() {
-    if (!dom.activeSongPill || !dom.btnClearSong) return;
-    if (state.activeSong) {
-      dom.activeSongPill.textContent = `${state.activeSong.title} – ${state.activeSong.artist}`;
-      dom.btnClearSong.hidden = false;
-    } else {
-      dom.activeSongPill.textContent = 'Freies Singen (kein Song)';
-      dom.btnClearSong.hidden = true;
-    }
+    const song = state.activeSong;
+    if (dom.activeSongTitle) dom.activeSongTitle.textContent = song?.title || 'Freies Singen';
+    if (dom.activeSongMeta) dom.activeSongMeta.textContent = song?.artist || 'Song auswählen';
+    if (dom.btnClearSong) dom.btnClearSong.hidden = !song;
   }
 
   function renderLyricsList() {
-    if (!dom.lyricsScrollList || !dom.lyricsPanel) return;
-    if (!state.activeSong) {
-      dom.lyricsPanel.hidden = true;
-      dom.lyricsScrollList.innerHTML = '';
-      return;
-    }
-
-    const withTargets = hasTargetNotes();
-    dom.lyricsPanel.hidden = state.drillMode !== 'sing' || (withTargets && !state.lyricsDrawerOpen);
-    if (!state.activeLyrics.length) {
-      dom.lyricsScrollList.innerHTML = '<p class="empty-hint">Für diesen Song ist kein Text hinterlegt.</p>';
-      if (dom.lyricsControlsRow) {
-        dom.lyricsControlsRow.hidden = !(state.drillMode === 'sing' && withTargets);
-      }
-      return;
-    }
-
-    const hasTimedLines = state.activeLyrics.some((l) => Number.isFinite(l.timeSec));
-    if (dom.lyricsSyncHint) {
-      dom.lyricsSyncHint.textContent = withTargets
-        ? 'Ziel-Balken-Modus: Zeile antippen für manuellen Zeitsprung.'
-        : hasTimedLines
-          ? '1-Tap-Sync: Tippe genau dann auf eine Zeile, wenn du dort mitsingst – erst dann läuft der Text mit.'
-          : 'Nur-Text-Modus: Tippe auf eine Zeile als Lesezeichen.';
-    }
-    if (dom.lyricsControlsRow) {
-      dom.lyricsControlsRow.hidden = state.drillMode !== 'sing' || (!hasTimedLines && !withTargets);
-    }
-
+    if (!dom.lyricsScrollList) return;
     dom.lyricsScrollList.innerHTML = state.activeLyrics
       .map((line, idx) => {
-        const timeStr = Number.isFinite(line.timeSec) ? formatClock(line.timeSec) : '--:--';
         const activeClass = idx === state.activeLyricIndex ? ' is-active' : '';
-        return `
-          <button type="button" class="lyric-line-btn${activeClass}" data-index="${idx}">
-            <span class="lyric-line-time">${timeStr}</span>
-            <span class="lyric-line-text">${escapeHtml(line.text)}</span>
-          </button>
-        `;
+        return `<button type="button" class="lyric-line-btn${activeClass}" data-index="${idx}">${escapeHtml(line.text)}</button>`;
       })
       .join('');
   }
@@ -2474,8 +2377,8 @@ function initApp() {
       state.lyricsPlaying = true;
       state.lyricsPaused = false;
       if (dom.lyricsClock) dom.lyricsClock.textContent = formatClock(line.timeSec);
-      updateSyncLyricsUI(line.timeSec);
-      updateLyricsControlsUI();
+      state.lyricsDrawerOpen = false;
+      updateSingLayout();
     }
   }
 
@@ -2506,26 +2409,13 @@ function initApp() {
   }
 
   function updateLyricsControlsUI() {
-    if (!dom.btnLyricsPause) return;
-    if (isSpotifyDrivingActiveSong()) {
-      const sp = state.spotifyPoller.getInterpolatedState();
-      dom.btnLyricsPause.textContent = sp.playing ? 'Spotify Live' : 'Spotify Pause';
-      dom.btnLyricsPause.disabled = true;
-      return;
-    }
-
-    const withTargets = hasTargetNotes();
-    if (!state.lyricsPlaying) {
-      dom.btnLyricsPause.textContent = withTargets ? 'Start' : 'Wartet auf 1-Tap';
-      dom.btnLyricsPause.disabled = !withTargets;
-    } else {
-      dom.btnLyricsPause.disabled = false;
-      dom.btnLyricsPause.textContent = state.lyricsPaused
-        ? 'Weiter'
-        : withTargets
-          ? 'Pause'
-          : 'Text pausieren';
-    }
+    const btn = dom.btnLyricsPause;
+    if (!btn) return;
+    const { playing } = getActiveSongClock();
+    // Spotify steuert sich selbst; ohne Noten startet erst das Antippen einer Zeile
+    btn.hidden = isSpotifyDrivingActiveSong() || (!state.lyricsPlaying && !hasTargetNotes());
+    btn.classList.toggle('is-playing', playing);
+    btn.setAttribute('aria-label', playing ? 'Text anhalten' : 'Text starten');
   }
 
   function nudgePlaybackTiming(deltaSec) {
@@ -2540,7 +2430,7 @@ function initApp() {
       if (dom.lyricsClock) dom.lyricsClock.textContent = formatClock(clock.timeSec);
       syncActiveLyricToTime(clock.timeSec);
       updateSyncLyricsUI(clock.timeSec);
-      showToast(`Sync-Offset: ${saved > 0 ? '+' : ''}${saved} ms`);
+      showToast(`Zeit-Versatz: ${saved > 0 ? '+' : ''}${saved} ms`);
       return;
     }
 
@@ -2562,6 +2452,19 @@ function initApp() {
 
   // ─── LRCLIB Suche & Gespeicherte Songs ────────────────────────────────────
 
+  /** Treffer ersetzen die Bibliothek, bis die Suche geschlossen wird. */
+  function setSearchOpen(open) {
+    state.searchOpen = open;
+    if (dom.lrclibResultsList) dom.lrclibResultsList.hidden = !open;
+    if (dom.savedSongsList) dom.savedSongsList.hidden = open;
+    if (dom.btnCloseLrclib) dom.btnCloseLrclib.hidden = !open;
+    if (dom.btnImportPlaylist) dom.btnImportPlaylist.hidden = open;
+    if (dom.songsScroll) dom.songsScroll.scrollTop = 0;
+    if (open) return;
+    if (dom.lrclibSearchInput) dom.lrclibSearchInput.value = '';
+    renderSavedSongs();
+  }
+
   async function runLrclibSearch(query) {
     const clean = String(query || '').trim();
     if (!clean) {
@@ -2569,25 +2472,34 @@ function initApp() {
       return;
     }
 
-    if (dom.lrclibResultsSection) dom.lrclibResultsSection.hidden = false;
-    if (dom.lrclibResultsStatus) dom.lrclibResultsStatus.textContent = `Suche „${clean}“…`;
+    setSearchOpen(true);
+    if (dom.songsCountText) dom.songsCountText.textContent = 'Suche läuft…';
     if (dom.lrclibResultsList) dom.lrclibResultsList.innerHTML = '';
 
     try {
       const results = await searchLrclib(clean);
       state.lrclibResults = results;
-      if (dom.lrclibResultsStatus) {
-        dom.lrclibResultsStatus.textContent = results.length
-          ? `${results.length} Treffer bei LRCLIB`
-          : 'Keine passenden Songs gefunden.';
+      if (dom.songsCountText) {
+        dom.songsCountText.textContent = results.length ? `${results.length} Treffer` : 'Nichts gefunden';
       }
       renderLrclibResults();
     } catch (err) {
       console.error(err);
-      if (dom.lrclibResultsStatus) {
-        dom.lrclibResultsStatus.textContent = err.message || 'LRCLIB derzeit nicht erreichbar.';
-      }
+      if (dom.songsCountText) dom.songsCountText.textContent = 'Suche gerade nicht erreichbar';
     }
+  }
+
+  function songCardText(song, badge) {
+    const meta = [escapeHtml(song.artist || 'Unbekannt'), song.durationSec ? formatClock(song.durationSec) : '']
+      .filter(Boolean)
+      .join(' · ');
+    return `
+      <span class="song-card-text">
+        <span class="song-title">${escapeHtml(song.title)}</span>
+        <span class="song-meta">${meta}</span>
+      </span>
+      ${badge ? `<span class="badge">${badge}</span>` : ''}
+    `;
   }
 
   function renderLrclibResults() {
@@ -2599,17 +2511,9 @@ function initApp() {
 
     dom.lrclibResultsList.innerHTML = state.lrclibResults
       .map((item, idx) => {
-        const badge = item.hasSynced
-          ? '<span class="badge-synced">Synchronisiert</span>'
-          : '<span class="badge-plain">Nur Text</span>';
-        const dur = item.durationSec ? formatClock(item.durationSec) : '–';
         return `
-          <button type="button" class="lrclib-card" data-lrclib-index="${idx}">
-            <div class="lrclib-card-info">
-              <div class="lrclib-card-title">${escapeHtml(item.title)}</div>
-              <div class="lrclib-card-meta">${escapeHtml(item.artist)} · ${dur}</div>
-            </div>
-            ${badge}
+          <button type="button" class="song-card song-card-main" data-lrclib-index="${idx}">
+            ${songCardText(item, item.hasSynced ? '' : 'Nur Text')}
           </button>
         `;
       })
@@ -2639,8 +2543,8 @@ function initApp() {
 
       state.songs = await getAllSongs();
       await selectSong(record.id);
-      renderSavedSongs();
-      showToast(`„${record.title}“ offline gespeichert.`);
+      setSearchOpen(false);
+      showToast(`„${record.title}“ gespeichert`);
       switchTab('sing');
     } catch (err) {
       console.error('Fehler beim Speichern des LRCLIB-Songs:', err);
@@ -2719,18 +2623,17 @@ function initApp() {
   }
 
   function renderSavedSongs() {
-    if (dom.songsCountText) {
-      dom.songsCountText.textContent = `${state.songs.length} offline gespeichert`;
-    }
-    if (dom.savedSongsLabel) {
-      dom.savedSongsLabel.hidden = state.songs.length === 0;
+    if (dom.songsCountText && !state.searchOpen) {
+      const n = state.songs.length;
+      dom.songsCountText.textContent = n === 1 ? '1 Song' : n ? `${n} Songs` : 'Noch leer';
     }
     if (!dom.savedSongsList) return;
 
     if (!state.songs.length) {
       dom.savedSongsList.innerHTML = `
-        <div class="card">
-          <p class="empty-hint">Noch keine Songs gespeichert. Importiere unten eine <code>playlist.json</code>, suche über LRCLIB oder tippe oben auf „Frei singen“.</p>
+        <div class="empty-state">
+          <strong>Noch keine Songs</strong>
+          <p>Suche unten nach einem Lied. Der Text wird gleich mitgespeichert.</p>
         </div>
       `;
       return;
@@ -2739,39 +2642,48 @@ function initApp() {
     dom.savedSongsList.innerHTML = state.songs
       .map((song) => {
         const isCurrent = state.activeSong && state.activeSong.id === song.id;
-        const hasNotes = Array.isArray(song.notes) && song.notes.length > 0;
-        const notesBadge = hasNotes
-          ? '<span class="badge-notes">Ziel-Balken</span>'
-          : '';
-        const lyricsBadge = song.hasSynced
-          ? '<span class="badge-synced">Synchronisiert</span>'
-          : '<span class="badge-plain">Nur Text</span>';
-        const dur = song.durationSec ? formatClock(song.durationSec) : '–';
+        const id = escapeHtml(song.id);
+        const badge = hasTargetNotes(song) ? 'Mit Noten' : song.hasSynced ? '' : 'Nur Text';
         return `
-          <article class="song-card${isCurrent ? ' is-selected' : ''}" data-song-id="${escapeHtml(song.id)}" role="listitem">
-            <div class="song-card-top" data-action="select-song" data-song-id="${escapeHtml(song.id)}">
-              <div>
-                <h3 class="song-card-title">${escapeHtml(song.title)}</h3>
-                <p class="song-card-artist">${escapeHtml(song.artist || 'Unbekannt')}</p>
-              </div>
-              <div class="song-badges">
-                ${notesBadge}
-                ${lyricsBadge}
-                <span class="badge-tag">${dur}</span>
-              </div>
-            </div>
-            <div class="song-card-actions">
-              <button type="button" class="chip-btn" data-action="select-song" data-song-id="${escapeHtml(song.id)}">
-                ${isCurrent ? 'Aktiv' : 'Singen'}
-              </button>
-              <button type="button" class="chip-btn" data-action="delete-song" data-song-id="${escapeHtml(song.id)}" aria-label="Song löschen">
-                Löschen
-              </button>
-            </div>
+          <article class="song-card${isCurrent ? ' is-selected' : ''}" role="listitem">
+            <button type="button" class="song-card-main" data-action="select-song" data-song-id="${id}">
+              ${songCardText(song, badge)}
+            </button>
+            <details class="song-menu" name="song-menu">
+              <summary class="icon-btn icon-btn-plain" aria-label="Mehr zu ${escapeHtml(song.title)}">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.5v.01M12 12v.01M12 18.5v.01"/></svg>
+              </summary>
+              <button type="button" class="chip-btn" data-action="delete-song" data-song-id="${id}">Löschen</button>
+            </details>
           </article>
         `;
       })
       .join('');
+  }
+
+  async function deleteSongWithUndo(songId) {
+    try {
+      const wasActive = String(state.activeSong?.id) === String(songId);
+      const deleted = await deleteSong(songId);
+      if (wasActive) await selectSong(null);
+      state.songs = await getAllSongs();
+      renderSavedSongs();
+      showToast('Song gelöscht', 6000, async () => {
+        try {
+          await restoreSong(deleted);
+          state.songs = await getAllSongs();
+          if (wasActive && !state.activeSong) await selectSong(songId);
+          renderSavedSongs();
+          showToast('Song wiederhergestellt');
+        } catch (err) {
+          console.error('Wiederherstellen fehlgeschlagen:', err);
+          showToast('Wiederherstellen fehlgeschlagen.');
+        }
+      });
+    } catch (err) {
+      console.error('Löschen fehlgeschlagen:', err);
+      showToast('Löschen fehlgeschlagen.');
+    }
   }
 
   // ─── Stimmkalibrierung (3 Schritte, reine Pitch-Messung) ──────────────────
@@ -2922,7 +2834,6 @@ function initApp() {
       state.freeViewCenter = null;
       if (state.octaveAuto && hasTargetNotes()) {
         state.octaveShift = computeAutoOctaveShift(state.activeSong.notes, state.profile);
-        updateOctaveButtonUI();
       }
       closeCalibrationModal(false);
       renderProfileView();
@@ -3294,6 +3205,9 @@ function initApp() {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
+    dom.settingsBtns.forEach((btn) => btn.addEventListener('click', () => switchTab('profile')));
+    dom.btnPickSong?.addEventListener('click', () => switchTab('songs'));
+
     dom.segBtns.forEach((btn) => {
       btn.addEventListener('click', () => setDrillMode(btn.dataset.drillMode));
     });
@@ -3305,7 +3219,11 @@ function initApp() {
       else startRecording();
     });
 
-    dom.btnResetTake?.addEventListener('click', resetCurrentTake);
+    dom.btnRewind?.addEventListener('click', rewindSong);
+    dom.btnTune?.addEventListener('click', () => {
+      state.tuneOpen = !state.tuneOpen;
+      updateSingLayout();
+    });
 
     // 1-Tap-Sync Lyrics
     dom.lyricsScrollList?.addEventListener('click', (ev) => {
@@ -3332,24 +3250,20 @@ function initApp() {
       updateLyricsControlsUI();
     });
 
-    dom.btnOctaveShift?.addEventListener('click', () => {
-      if (state.octaveAuto) {
-        state.octaveAuto = false;
-        state.octaveShift = state.octaveShift === -12 ? 0 : state.octaveShift === 0 ? 12 : -12;
-      } else if (state.octaveShift === -12) {
-        state.octaveShift = 0;
-      } else if (state.octaveShift === 0) {
-        state.octaveShift = 12;
-      } else {
-        state.octaveAuto = true;
-        state.octaveShift = computeAutoOctaveShift(state.activeSong?.notes || [], state.profile);
-      }
-      updateOctaveButtonUI();
+    dom.octaveBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.octaveAuto = btn.dataset.octave === 'auto';
+        state.octaveShift = state.octaveAuto
+          ? computeAutoOctaveShift(state.activeSong?.notes || [], state.profile)
+          : Number(btn.dataset.octave);
+        updateSingLayout();
+      });
     });
 
     dom.btnToggleLyricsDrawer?.addEventListener('click', () => {
       state.lyricsDrawerOpen = !state.lyricsDrawerOpen;
-      setDrillMode(state.drillMode);
+      updateSingLayout();
+      if (state.lyricsDrawerOpen) highlightLyricButton(state.activeLyricIndex);
     });
 
     dom.btnNudgeBack?.addEventListener('click', () => nudgePlaybackTiming(-0.3));
@@ -3366,18 +3280,13 @@ function initApp() {
     dom.btnImportBackup?.addEventListener('click', () => dom.backupFileInput?.click());
     dom.backupFileInput?.addEventListener('change', handleBackupFileSelected);
 
-    dom.btnFreeSing?.addEventListener('click', async () => {
-      await selectSong(null);
-      switchTab('sing');
-    });
-
     dom.lrclibSearchForm?.addEventListener('submit', (ev) => {
       ev.preventDefault();
       runLrclibSearch(dom.lrclibSearchInput?.value);
     });
 
     dom.btnCloseLrclib?.addEventListener('click', () => {
-      if (dom.lrclibResultsSection) dom.lrclibResultsSection.hidden = true;
+      setSearchOpen(false);
     });
 
     dom.lrclibResultsList?.addEventListener('click', (ev) => {
@@ -3389,14 +3298,7 @@ function initApp() {
     dom.savedSongsList?.addEventListener('click', async (ev) => {
       const delBtn = ev.target.closest('[data-action="delete-song"]');
       if (delBtn) {
-        const songId = delBtn.dataset.songId;
-        await deleteSong(songId);
-        state.songs = await getAllSongs();
-        if (state.activeSong && String(state.activeSong.id) === String(songId)) {
-          await selectSong(null);
-        }
-        renderSavedSongs();
-        showToast('Song gelöscht.');
+        await deleteSongWithUndo(delBtn.dataset.songId);
         return;
       }
 
@@ -3405,6 +3307,12 @@ function initApp() {
         await selectSong(selBtn.dataset.songId);
         switchTab('sing');
       }
+    });
+
+    // Offenes „⋮“-Menü schließt beim Tippen daneben
+    document.addEventListener('click', (ev) => {
+      const open = document.querySelector('.song-menu[open]');
+      if (open && !open.contains(ev.target)) open.open = false;
     });
 
     // Calibration Modal
@@ -3571,7 +3479,7 @@ function initApp() {
       }
     };
 
-    window.addEventListener('resize', resizeCanvas);
+    if (window.ResizeObserver && dom.pitchCanvas) new ResizeObserver(resizeCanvas).observe(dom.pitchCanvas);
     window.addEventListener('pagehide', handleAppBackgrounded);
     document.addEventListener('visibilitychange', () => {
       syncSpotifyPollingState();
@@ -3600,19 +3508,9 @@ function initApp() {
       return;
     }
     dom.spotifySyncPill.hidden = false;
-    if (state.spotifyRateLimitText) {
-      dom.spotifySyncPill.textContent = state.spotifyRateLimitText;
-      dom.spotifySyncPill.classList.add('is-paused');
-      return;
-    }
-    if (info.playing) {
-      const matched = state.activeSong?.spotifyId && info.track?.spotifyId === state.activeSong.spotifyId;
-      dom.spotifySyncPill.textContent = matched ? 'Spotify · Live' : 'Spotify · Läuft';
-      dom.spotifySyncPill.classList.remove('is-paused');
-    } else {
-      dom.spotifySyncPill.textContent = 'Spotify · Pause';
-      dom.spotifySyncPill.classList.add('is-paused');
-    }
+    const matched = state.activeSong?.spotifyId && info.track?.spotifyId === state.activeSong.spotifyId;
+    const status = state.spotifyRateLimitText || (!info.playing ? 'pausiert' : matched ? 'live' : 'läuft');
+    dom.spotifySyncPill.textContent = ` · Spotify ${status}`;
   }
 
   function syncSpotifyPollingState() {
@@ -3650,7 +3548,7 @@ function initApp() {
         updateLyricsControlsUI();
       },
       onRateLimit: (retrySec) => {
-        state.spotifyRateLimitText = `Spotify · Limit (${retrySec}s)`;
+        state.spotifyRateLimitText = `wartet ${retrySec} s`;
         updateSpotifyLivePill({ playing: false });
         showToast(`Spotify-Limit erreicht – Sync pausiert für ${retrySec} s.`);
       },
@@ -3686,7 +3584,6 @@ function initApp() {
     const show = state.updateAvailable && !state.isRecording && !state.micBusy && !state.calActive;
     if (dom.updateBar.hidden === !show) return;
     dom.updateBar.hidden = !show;
-    resizeCanvas();
   }
 
   /** Nach einem Kaltstart kann der Code schon neu sein, bevor der neue Service Worker übernimmt – dann kein Hinweis. */
@@ -3756,7 +3653,6 @@ function initApp() {
     state.songs = await getAllSongs();
     state.sessions = await getAllSessions();
 
-    if (dom.wakeLockIndicator) dom.wakeLockIndicator.hidden = true;
     populateGeminiModelSelect();
     initSpotifyPoller();
 
@@ -3769,7 +3665,6 @@ function initApp() {
     }
 
     bindEvents();
-    resizeCanvas();
     renderProfileView();
     renderSavedSongs();
     renderHistory();
