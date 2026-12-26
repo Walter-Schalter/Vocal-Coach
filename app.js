@@ -5,6 +5,8 @@ import {
   getSong,
   getSongBySpotifyId,
   importPlaylistPackage,
+  exportBackup,
+  importBackup,
   saveSong,
   deleteSong,
   getVoiceProfile,
@@ -1112,6 +1114,11 @@ function initApp() {
     geminiCustomModelWrap: $('#gemini-custom-model-wrap'),
     geminiCustomModelInput: $('#gemini-custom-model-input'),
     btnSaveGemini: $('#btn-save-gemini'),
+    micDeviceSelect: $('#mic-device-select'),
+    micDeviceHint: $('#mic-device-hint'),
+    btnExportBackup: $('#btn-export-backup'),
+    btnImportBackup: $('#btn-import-backup'),
+    backupFileInput: $('#backup-file-input'),
     historyCount: $('#history-count'),
     historyList: $('#history-list'),
 
@@ -1264,14 +1271,21 @@ function initApp() {
    * Öffnet den Mikrofon-Stream. WICHTIG: echoCancellation strikt false – sonst schaltet Android
    * in den VoIP-Modus und wirft Spotify von den Bluetooth-Kopfhörern auf den Handy-Lautsprecher.
    */
-  function openMicStream(deviceId) {
+  async function openMicStream(deviceId) {
     const audio = {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false
     };
     if (deviceId) audio.deviceId = { exact: deviceId };
-    return navigator.mediaDevices.getUserMedia({ audio });
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio });
+    } catch (err) {
+      if (err.name !== 'NotAllowedError') throw err;
+      throw new Error(
+        'Mikrofon ist nicht erlaubt. Öffne Chrome → Einstellungen → Website-Einstellungen → Mikrofon und lass diese Seite zu.'
+      );
+    }
   }
 
   async function acquireMicStream() {
@@ -1736,7 +1750,7 @@ function initApp() {
       console.error(err);
       stopMicPipeline();
       await releaseWakeLock();
-      showToast(err.message || 'Mikrofon konnte nicht gestartet werden.');
+      showToast(err.message || 'Mikrofon konnte nicht gestartet werden.', 7000);
     } finally {
       state.micBusy = false;
     }
@@ -2592,6 +2606,46 @@ function initApp() {
     }
   }
 
+  async function handleBackupExport() {
+    try {
+      const url = URL.createObjectURL(new Blob([await exportBackup()], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `stimmcoach-backup-${new Date().toLocaleDateString('sv-SE')}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      showToast('Backup wird heruntergeladen.');
+    } catch (err) {
+      console.error('Backup-Export fehlgeschlagen:', err);
+      showToast('Backup konnte nicht erstellt werden.');
+    }
+  }
+
+  async function handleBackupFileSelected() {
+    const input = dom.backupFileInput;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      const result = await importBackup(await file.text());
+      state.songs = await getAllSongs();
+      state.sessions = await getRecentSessions(20);
+      const profile = await getVoiceProfile();
+      if (profile?.calibrated) state.profile = profile;
+      state.freeViewCenter = null;
+      await selectSong(state.activeSong?.id);
+      renderSavedSongs();
+      renderProfileView();
+      renderHistory();
+      showToast(`Backup geladen: ${result.newSongs} neue Songs, ${result.newSessions} neue Aufnahmen.`);
+    } catch (err) {
+      console.error('Backup-Import fehlgeschlagen:', err);
+      showToast(err.message || 'Backup konnte nicht geladen werden.', 5000);
+    } finally {
+      input.value = '';
+    }
+  }
+
   function renderSavedSongs() {
     if (dom.songsCountText) {
       dom.songsCountText.textContent = `${state.songs.length} offline gespeichert`;
@@ -2723,7 +2777,7 @@ function initApp() {
       updateCalibrationStepUI();
     } catch (err) {
       stopMicPipeline();
-      showToast(err.message || 'Mikrofon für Kalibrierung nicht bereit.');
+      showToast(err.message || 'Mikrofon für Kalibrierung nicht bereit.', 7000);
     } finally {
       state.micBusy = false;
     }
@@ -3159,6 +3213,10 @@ function initApp() {
     });
 
     dom.playlistFileInput?.addEventListener('change', handlePlaylistFileSelected);
+
+    dom.btnExportBackup?.addEventListener('click', handleBackupExport);
+    dom.btnImportBackup?.addEventListener('click', () => dom.backupFileInput?.click());
+    dom.backupFileInput?.addEventListener('change', handleBackupFileSelected);
 
     dom.btnFreeSing?.addEventListener('click', async () => {
       await selectSong(null);

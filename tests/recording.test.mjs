@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { stores } from './fake-indexeddb.mjs';
 
 // ─── Kleinster Browser-Ersatz, um die echte App in Node zu bedienen ──────────
 
@@ -36,37 +37,8 @@ const navButtons = ['sing', 'songs', 'profile'].map((tab) => {
   return btn;
 });
 
-// IndexedDB: nur was db.js benutzt
-const stores = { songs: new Map(), audioBlobs: new Map(), profile: new Map(), sessions: new Map() };
-let nextSessionId = 1;
-const request = (result) => {
-  const req = { result };
-  setTimeout(() => req.onsuccess?.({ target: req }));
-  return req;
-};
-const fakeDb = {
-  transaction() {
-    const tx = {
-      objectStore: (name) => ({
-        getAll: () => request([...stores[name].values()]),
-        get: (id) => request(stores[name].get(id)),
-        put: (rec) => request(stores[name].set(rec.id, rec)),
-        delete: (id) => request(stores[name].delete(id)),
-        add: (rec) => {
-          const id = nextSessionId;
-          nextSessionId += 1;
-          stores[name].set(id, { ...rec, id });
-          return request(id);
-        }
-      })
-    };
-    // Abschluss erst melden, wenn jemand darauf wartet
-    Object.defineProperty(tx, 'oncomplete', { set: (fn) => setTimeout(fn) });
-    return tx;
-  }
-};
-
 const streams = [];
+let micDenied = false;
 const liveStreams = () => streams.filter((s) => s.live).length;
 const node = () => ({ connect() {}, disconnect() {}, port: {}, gain: {} });
 
@@ -96,7 +68,6 @@ globalThis.MediaRecorder = class {
   start() { this.state = 'recording'; this.ondataavailable({ data: new Blob(['x']) }); }
   stop() { this.state = 'inactive'; setTimeout(() => this.onstop()); }
 };
-globalThis.indexedDB = { open: () => request(fakeDb) };
 globalThis.requestAnimationFrame = () => 0;
 globalThis.localStorage = {
   data: { vc_onboarding_skipped: '1' },
@@ -113,6 +84,7 @@ Object.defineProperty(globalThis, 'navigator', {
       enumerateDevices: async () => [],
       getUserMedia: async () => {
         await wait(5);
+        if (micDenied) throw Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' });
         const stream = {
           live: true,
           getTracks: () => [{ stop() { stream.live = false; } }],
@@ -197,4 +169,22 @@ test('C14: Doppeltipp und Abbruch beim Kalibrierungs-Start', async () => {
   el('#btn-cal-skip').click();
   await wait(60);
   assert.equal(liveStreams(), 0);
+});
+
+test('Mikrofon verweigert: deutsche Anleitung bei Aufnahme und Kalibrierung', async () => {
+  micDenied = true;
+  const toast = el('#toast');
+  toast.textContent = '';
+  record.click();
+  await wait(60);
+  assert.match(toast.textContent, /Mikrofon ist nicht erlaubt.*Website-Einstellungen/);
+
+  toast.textContent = '';
+  el('#btn-start-calibration').click();
+  await wait();
+  el('#btn-cal-action').click();
+  await wait(60);
+  assert.match(toast.textContent, /Mikrofon ist nicht erlaubt.*Website-Einstellungen/);
+  el('#btn-cal-skip').click();
+  micDenied = false;
 });

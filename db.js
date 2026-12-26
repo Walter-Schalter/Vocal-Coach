@@ -242,6 +242,19 @@ export function parsePlaylistJson(input) {
 const UNKNOWN_TITLE = 'Unbekannter Titel';
 const UNKNOWN_ARTIST = 'Unbekannter Artist';
 
+/** Ergänzt leere Angaben in target aus source, vorhandene bleiben unverändert. */
+function fillMissing(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    const isMissing =
+      !target[key] ||
+      (Array.isArray(target[key]) && target[key].length === 0) ||
+      target[key] === UNKNOWN_TITLE ||
+      target[key] === UNKNOWN_ARTIST;
+    if (isMissing) target[key] = value;
+  }
+  return target;
+}
+
 /**
  * Gleicht Playlist-Songs mit der Bibliothek ab: zuerst über spotifyId, sonst über Titel + Artist,
  * wenn mindestens einer Seite die spotifyId fehlt. Fehlende Angaben überschreiben nichts.
@@ -270,14 +283,7 @@ export function mergePlaylistSongs(existing, songs, now = Date.now()) {
       updatedAt: now + idx
     };
     if (prev) {
-      for (const [key, value] of Object.entries(prev)) {
-        const isMissing =
-          !record[key] ||
-          (Array.isArray(record[key]) && record[key].length === 0) ||
-          record[key] === UNKNOWN_TITLE ||
-          record[key] === UNKNOWN_ARTIST;
-        if (isMissing) record[key] = value;
-      }
+      fillMissing(record, prev);
       record.hasSynced = Boolean(record.syncedLyrics);
       library[prevIdx] = record;
       updatedCount += 1;
@@ -289,6 +295,118 @@ export function mergePlaylistSongs(existing, songs, now = Date.now()) {
   });
 
   return { records, importedCount, updatedCount };
+}
+
+// ─── Backup (nur IndexedDB-Daten; API-Key und Spotify-Tokens liegen im localStorage und bleiben außen vor) ───
+
+const BACKUP_APP = 'stimmcoach-backup';
+
+export function parseBackupJson(text) {
+  const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const isNumberOrEmpty = (v) => v === null || v === undefined || Number.isFinite(v);
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('Diese Datei ist kein gültiges Backup (kein lesbares JSON).');
+  }
+  if (!isRecord(data) || data.app !== BACKUP_APP) {
+    throw new Error('Diese Datei ist kein StimmCoach-Backup.');
+  }
+  if (data.version !== 1) {
+    throw new Error('Dieses Backup stammt aus einer anderen App-Version und kann nicht gelesen werden.');
+  }
+
+  const songsOk =
+    Array.isArray(data.songs) &&
+    data.songs.every(
+      (s) => isRecord(s) && typeof s.id === 'string' && s.id && typeof s.title === 'string'
+    );
+  const sessionsOk =
+    Array.isArray(data.sessions) &&
+    data.sessions.every(
+      (s) =>
+        isRecord(s) &&
+        Number.isFinite(s.createdAt) &&
+        [s.durationSec, s.stabilityPct, s.saggingPhrases, s.aiScore].every(isNumberOrEmpty) &&
+        (!s.aiFeedback ||
+          (isRecord(s.aiFeedback) &&
+            [s.aiFeedback.strengths, s.aiFeedback.improvements].every((l) => !l || Array.isArray(l))))
+    );
+  const profileOk =
+    data.profile === null ||
+    (isRecord(data.profile) &&
+      [data.profile.lowMidi, data.profile.passaggioMidi, data.profile.highMidi].every(Number.isFinite));
+  if (!songsOk || !sessionsOk || !profileOk) {
+    throw new Error('Das Backup ist beschädigt. Es wurde nichts importiert.');
+  }
+
+  return {
+    songs: data.songs.map((s) => ({ ...s, notes: normalizeNotesArray(s.notes) })),
+    sessions: data.sessions,
+    profile: data.profile
+  };
+}
+
+export async function exportBackup() {
+  const db = await openDB();
+  const tx = db.transaction(['songs', 'sessions', 'profile'], 'readonly');
+  const [songs, sessions, profile] = await Promise.all([
+    reqToPromise(tx.objectStore('songs').getAll()),
+    reqToPromise(tx.objectStore('sessions').getAll()),
+    reqToPromise(tx.objectStore('profile').get('default'))
+  ]);
+  return JSON.stringify({ app: BACKUP_APP, version: 1, songs, sessions, profile: profile || null });
+}
+
+/** Führt ein Backup mit den vorhandenen Daten zusammen: Vorhandenes gewinnt, nur Fehlendes wird ergänzt. */
+export async function importBackup(text) {
+  const backup = parseBackupJson(text);
+  const db = await openDB();
+  const tx = db.transaction(['songs', 'sessions', 'profile'], 'readwrite');
+  const songStore = tx.objectStore('songs');
+  const sessionStore = tx.objectStore('sessions');
+  const profileStore = tx.objectStore('profile');
+  const [localSongs, localSessions, localProfile] = await Promise.all([
+    reqToPromise(songStore.getAll()),
+    reqToPromise(sessionStore.getAll()),
+    reqToPromise(profileStore.get('default'))
+  ]);
+
+  let newSongs = 0;
+  for (const song of backup.songs) {
+    const local =
+      localSongs.find((s) => s.id === song.id) ||
+      localSongs.find((s) => song.spotifyId && s.spotifyId === song.spotifyId);
+    if (local) {
+      fillMissing(local, song);
+      if (local.syncedLyrics) local.hasSynced = true;
+      songStore.put(local);
+    } else {
+      songStore.put(song);
+      newSongs += 1;
+    }
+  }
+
+  let newSessions = 0;
+  for (const { id, ...session } of backup.sessions) {
+    // Die id wird je Gerät vergeben, der Zeitstempel in ms kennzeichnet den Take
+    const local = localSessions.find((s) => s.createdAt === session.createdAt);
+    if (local) {
+      sessionStore.put(fillMissing(local, session));
+    } else {
+      sessionStore.add(session);
+      newSessions += 1;
+    }
+  }
+
+  if (backup.profile?.calibrated && !localProfile?.calibrated) {
+    profileStore.put({ ...backup.profile, id: 'default' });
+  }
+
+  await txComplete(tx);
+  return { newSongs, newSessions };
 }
 
 // ─── Song-, Profil- & Session-Speicher ───────────────────────────────────────

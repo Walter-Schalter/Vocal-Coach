@@ -367,6 +367,25 @@
             <p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>
           </div>
         </article>
+
+        <!-- Backup -->
+        <article class="card">
+          <div class="card-head-row">
+            <span class="card-label">Backup</span>
+          </div>
+          <div class="spotify-action-row">
+            <button id="btn-export-backup" class="btn-secondary full-width compact-btn" type="button">
+              Backup speichern
+            </button>
+            <button id="btn-import-backup" class="btn-secondary full-width compact-btn" type="button">
+              Backup laden
+            </button>
+          </div>
+          <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
+          <p class="privacy-note">
+            Enthält Songs, Stimmprofil und Verlauf – ohne Tonaufnahmen, API-Key und Spotify-Anmeldung. Beim Laden wird nur ergänzt, nichts gelöscht.
+          </p>
+        </article>
       </div>
     </section>
 
