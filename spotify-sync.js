@@ -59,10 +59,18 @@ export function saveSpotifyClientId(clientId) {
   return clean;
 }
 
+// Im Speicher gehalten, da beide Werte mehrmals pro Bild gebraucht werden (null = neu einlesen)
+let offsetCache = null;
+let connectedCache = null;
+
 export function getSpotifyOffsetMs() {
-  const raw = Number(lsGet(LS_SPOTIFY_OFFSET_MS));
-  if (!Number.isFinite(raw)) return 0;
-  return Math.max(-1500, Math.min(1500, Math.round(raw / 50) * 50));
+  if (offsetCache === null) {
+    const raw = Number(lsGet(LS_SPOTIFY_OFFSET_MS));
+    offsetCache = Number.isFinite(raw)
+      ? Math.max(-1500, Math.min(1500, Math.round(raw / 50) * 50))
+      : 0;
+  }
+  return offsetCache;
 }
 
 export function saveSpotifyOffsetMs(ms) {
@@ -71,6 +79,7 @@ export function saveSpotifyOffsetMs(ms) {
     ? Math.max(-1500, Math.min(1500, Math.round(num / 50) * 50))
     : 0;
   lsSet(LS_SPOTIFY_OFFSET_MS, String(clamped));
+  offsetCache = null;
   return clamped;
 }
 
@@ -88,6 +97,7 @@ export function getSpotifyTokens() {
 }
 
 export function saveSpotifyTokens(tokens) {
+  connectedCache = null;
   if (!tokens || typeof tokens !== 'object') {
     lsRemove(LS_SPOTIFY_TOKENS);
     return null;
@@ -103,14 +113,15 @@ export function saveSpotifyTokens(tokens) {
 }
 
 export function clearSpotifyTokens() {
+  connectedCache = null;
   lsRemove(LS_SPOTIFY_TOKENS);
   lsRemove(LS_SPOTIFY_PKCE_VERIFIER);
   lsRemove(LS_SPOTIFY_PKCE_STATE);
 }
 
 export function isSpotifyConnected() {
-  const tokens = getSpotifyTokens();
-  return Boolean(tokens && (tokens.accessToken || tokens.refreshToken));
+  if (connectedCache === null) connectedCache = getSpotifyTokens() !== null;
+  return connectedCache;
 }
 
 export function disconnectSpotify() {
@@ -351,6 +362,7 @@ export class SpotifySmartPoller {
     this.lastTrack = null;
     this.anchorProgressMs = 0;
     this.anchorPerfMs = this.nowPerf();
+    this.correctionMs = 0; // kleine Abweichung, die ab dem Anker über 1 s eingeblendet wird
   }
 
   setActive(enabled) {
@@ -394,7 +406,8 @@ export class SpotifySmartPoller {
 
   _rawInterpolatedMs(perfNow = this.nowPerf()) {
     if (!this.isPlaying) return this.anchorProgressMs;
-    return this.anchorProgressMs + Math.max(0, perfNow - this.anchorPerfMs);
+    const elapsedMs = Math.max(0, perfNow - this.anchorPerfMs);
+    return this.anchorProgressMs + elapsedMs + this.correctionMs * Math.min(1, elapsedMs / 1000);
   }
 
   getInterpolatedState(perfNow = this.nowPerf(), offsetMs = getSpotifyOffsetMs()) {
@@ -524,6 +537,7 @@ export class SpotifySmartPoller {
         this.isPlaying = nextPlaying;
         this.anchorProgressMs = adjustedProgressMs;
         this.anchorPerfMs = tAfter;
+        this.correctionMs = 0;
         jumped = true;
         await this.onTrackChange(trackInfo);
       } else {
@@ -533,11 +547,13 @@ export class SpotifySmartPoller {
           this.isPlaying = nextPlaying;
           this.anchorProgressMs = adjustedProgressMs;
           this.anchorPerfMs = tAfter;
+          this.correctionMs = 0;
           jumped = true;
         } else if (nextPlaying) {
-          // Sanfte Korrektur von Mini-Drift (<= 600 ms), damit Cursor ruhig bleibt
-          this.anchorProgressMs = prevLocalMs + driftMs * 0.25;
+          // Mini-Drift (<= 600 ms) gleichmäßig über 1 s ausgleichen statt zu springen
+          this.anchorProgressMs = prevLocalMs;
           this.anchorPerfMs = tAfter;
+          this.correctionMs = driftMs;
         }
       }
 

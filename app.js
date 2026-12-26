@@ -284,72 +284,85 @@ export function findSyncLyricPair(lyrics, timeSec) {
   };
 }
 
-export function buildPitchRenderModel(pitchTrail, now, windowMs = 5500, emaAlpha = 0.20) {
+const HOLD_MS = 250; // so lange bleiben Linie, Punkt und Notenanzeige bei kurzen Aussetzern stehen
+
+/** Gemeinsame Glättung für Live-Anzeige und Leuchtspur: ruhig auf gehaltenen Tönen, schnell bei Notenwechseln. */
+export class PitchSmoother {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.midi = null;
+    this.rawMidi = null;
+    this.ts = 0;
+    this.sawGap = false;
+  }
+
+  markGap() {
+    this.sawGap = true;
+  }
+
+  push(rawMidi, ts) {
+    const dSemi = Math.abs(rawMidi - this.rawMidi);
+    const restarted =
+      this.midi === null ||
+      ts - this.ts > HOLD_MS ||
+      dSemi > 6.0 ||
+      (this.sawGap && dSemi > 4.0);
+    const bridged = this.sawGap && !restarted;
+
+    if (restarted) {
+      this.midi = rawMidi;
+    } else {
+      // alpha 0.20 bis 0,3 Halbtöne Abstand, ansteigend auf 0.75 ab 0,8 Halbtönen
+      const diff = rawMidi - this.midi;
+      const jump = Math.min(1, Math.max(0, (Math.abs(diff) - 0.3) / 0.5));
+      this.midi += (0.20 + 0.55 * jump) * diff;
+    }
+    this.rawMidi = rawMidi;
+    this.ts = ts;
+    this.sawGap = false;
+    return { midi: this.midi, restarted, bridged };
+  }
+}
+
+/** Angezeigte Note beim freien Singen: wechselt erst, wenn die Stimme mehr als 65 ct entfernt ist. */
+export function pickDisplayNote(midi, currentNote) {
+  return currentNote !== null && Math.abs(midi - currentNote) <= 0.65 ? currentNote : Math.round(midi);
+}
+
+/** Bildmitte beim freien Singen (±9 Halbtöne): rückt nur nach, wenn die Stimme näher als 3 Halbtöne am Rand ist. */
+export function followViewportCenter(midi, center) {
+  return Math.max(midi - 6, Math.min(midi + 6, center));
+}
+
+export function buildPitchRenderModel(pitchTrail, now, windowMs = 5500) {
   const segments = [];
   const bridges = [];
+  const smoother = new PitchSmoother();
   let currentSeg = [];
-  let prevVoiced = null;
   let prevRendered = null;
-  let emaMidi = null;
-  let sawGap = false;
 
   for (const pt of pitchTrail) {
     if (pt.break) {
-      sawGap = true;
+      smoother.markGap();
       continue;
     }
     if (!Number.isFinite(pt.midi)) continue;
     const age = now - pt.ts;
     if (age > windowMs + 250) continue;
 
-    if (!prevVoiced) {
-      emaMidi = pt.midi;
-      const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
-      currentSeg.push(point);
-      prevVoiced = pt;
-      prevRendered = point;
-      sawGap = false;
-      continue;
+    const { midi, restarted, bridged } = smoother.push(pt.midi, pt.ts);
+    const point = { ts: pt.ts, midi, zone: pt.zone, inHoldBand: pt.inHoldBand };
+
+    if ((restarted || bridged) && currentSeg.length > 0) {
+      segments.push(currentSeg);
+      currentSeg = [];
     }
-
-    const dt = pt.ts - prevVoiced.ts;
-    const dSemi = Math.abs(pt.midi - prevVoiced.midi);
-    const isHardBreak = dt > 110 || dSemi > 6.0 || (sawGap && dSemi > 4.0);
-
-    if (isHardBreak) {
-      if (currentSeg.length > 0) {
-        segments.push(currentSeg);
-        currentSeg = [];
-      }
-      emaMidi = pt.midi;
-      const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
-      currentSeg.push(point);
-      prevVoiced = pt;
-      prevRendered = point;
-      sawGap = false;
-      continue;
-    }
-
-    // Gültige Fortsetzung oder kurze Konsonanten-Lücke (<= 110 ms & <= 4 Halbtöne)
-    emaMidi = emaMidi + emaAlpha * (pt.midi - emaMidi);
-    const point = { ts: pt.ts, midi: emaMidi, zone: pt.zone, inHoldBand: pt.inHoldBand };
-
-    if (sawGap) {
-      if (currentSeg.length > 0) {
-        segments.push(currentSeg);
-        currentSeg = [];
-      }
-      if (prevRendered) {
-        bridges.push({ from: prevRendered, to: point });
-      }
-      currentSeg.push(point);
-    } else {
-      currentSeg.push(point);
-    }
-
-    prevVoiced = pt;
+    if (bridged) bridges.push({ from: prevRendered, to: point });
+    currentSeg.push(point);
     prevRendered = point;
-    sawGap = false;
   }
 
   if (currentSeg.length > 0) {
@@ -970,11 +983,14 @@ function initApp() {
 
     // Live Telemetry & Canvas
     latestPitch: null,
-    liveEmaMidi: null,
-    liveEmaTs: 0,
+    smoother: new PitchSmoother(),
+    displayNote: null,
+    lastVoicedUiTs: 0,
     pitchTrail: [],
     viewportMinMidi: 47,
     viewportMaxMidi: 65,
+    freeViewCenter: null,
+    lastDrawTs: 0,
     analyzer: new TakeAnalyzer(),
     holdDrill: new HoldToneDrill(),
     slideDrill: new PassaggioSlideDrill(),
@@ -1335,8 +1351,7 @@ function initApp() {
     state.workletNode = null;
     state.silentGain = null;
     state.audioCtx = null;
-    state.liveEmaMidi = null;
-    state.liveEmaTs = 0;
+    state.smoother.reset();
     state.calCollecting = false;
 
     if (stream) {
@@ -1422,19 +1437,8 @@ function initApp() {
     const voiced = Boolean(frame.voiced) && Number.isFinite(rawMidi);
 
     let smoothedMidi = rawMidi;
-    if (voiced) {
-      const dt = now - state.liveEmaTs;
-      const dSemi = state.liveEmaMidi !== null ? Math.abs(rawMidi - state.liveEmaMidi) : 0;
-      if (state.liveEmaMidi === null || dt > 110 || dSemi > 6.0) {
-        smoothedMidi = rawMidi;
-      } else {
-        smoothedMidi = state.liveEmaMidi + 0.20 * (rawMidi - state.liveEmaMidi);
-      }
-      state.liveEmaMidi = smoothedMidi;
-      state.liveEmaTs = now;
-    } else if (now - state.liveEmaTs > 110) {
-      state.liveEmaMidi = null;
-    }
+    if (voiced) smoothedMidi = state.smoother.push(rawMidi, now).midi;
+    else state.smoother.markGap();
 
     const frameWithTs = {
       voiced,
@@ -1531,11 +1535,11 @@ function initApp() {
         );
       }
 
-      const note = activeTarget
-        ? midiToNoteName(activeTarget.targetMidi)
-        : midiToNoteName(Math.round(frame.midi));
+      state.lastVoicedUiTs = now;
+      state.displayNote = activeTarget ? null : pickDisplayNote(frame.midi, state.displayNote);
+      const note = midiToNoteName(activeTarget ? activeTarget.targetMidi : state.displayNote);
 
-      let cents = Math.round((frame.midi - Math.round(frame.midi)) * 100);
+      let cents = activeTarget ? 0 : Math.round((frame.midi - state.displayNote) * 100);
       let arrowSuffix = '';
       let accuracyState = Math.abs(cents) <= 35 ? 'good' : Math.abs(cents) <= 70 ? 'warn' : 'far';
 
@@ -1561,7 +1565,8 @@ function initApp() {
         dom.liveZoneBadge.dataset.zone = state.profile.calibrated ? zone.zone : 'none';
         dom.liveZoneBadge.textContent = state.profile.calibrated ? zone.label : 'Unkalibriert · A2–G4';
       }
-    } else {
+    } else if (!frame || now - state.lastVoicedUiTs > HOLD_MS) {
+      state.displayNote = null;
       if (dom.liveNoteBadge) dom.liveNoteBadge.textContent = '--';
       if (dom.liveCentsBadge) dom.liveCentsBadge.textContent = '-- ct';
       if (dom.centMeterDot) {
@@ -1792,8 +1797,7 @@ function initApp() {
     state.holdDrill.reset();
     state.slideDrill.reset();
     state.pitchTrail = [];
-    state.liveEmaMidi = null;
-    state.liveEmaTs = 0;
+    state.smoother.reset();
     state.lyricsPlaying = false;
     state.lyricsPaused = false;
     state.lyricsAnchorSongSec = 0;
@@ -1871,7 +1875,7 @@ function initApp() {
     const futureSec = 4.5;
     const totalSpanSec = pastSec + futureSec; // 6.0 s -> nowX bei 25% Breite
 
-    // Stabile Y-Achse: 10.-90. Perzentil (16-18 Halbtöne) inkl. aktivem Oktav-Shift + träger Lerp 0.04
+    // Stabile Y-Achse: 10.-90. Perzentil (16-18 Halbtöne) inkl. aktivem Oktav-Shift + träger, zeitbasierter Lerp
     let desiredMin = state.profile.lowMidi - 1;
     let desiredMax = state.profile.highMidi + 1;
     if (withTargets) {
@@ -1883,20 +1887,25 @@ function initApp() {
       );
       desiredMin = bounds.minMidi;
       desiredMax = bounds.maxMidi;
+      state.freeViewCenter = null;
     } else {
-      let targetCenter = state.profile.calibrated
-        ? state.profile.passaggioMidi
-        : (state.profile.lowMidi + state.profile.highMidi) / 2;
-      const recentVoiced = state.pitchTrail.filter((p) => !p.break && p.ts > now - 3500);
-      if (recentVoiced.length > 0) {
-        targetCenter = recentVoiced.reduce((acc, p) => acc + p.midi, 0) / recentVoiced.length;
+      if (state.freeViewCenter === null) {
+        state.freeViewCenter = state.profile.calibrated
+          ? state.profile.passaggioMidi
+          : (state.profile.lowMidi + state.profile.highMidi) / 2;
       }
-      desiredMin = targetCenter - 9;
-      desiredMax = targetCenter + 9;
+      if (state.latestPitch?.voiced) {
+        state.freeViewCenter = followViewportCenter(state.latestPitch.midi, state.freeViewCenter);
+      }
+      desiredMin = state.freeViewCenter - 9;
+      desiredMax = state.freeViewCenter + 9;
     }
 
-    state.viewportMinMidi += (desiredMin - state.viewportMinMidi) * 0.04;
-    state.viewportMaxMidi += (desiredMax - state.viewportMaxMidi) * 0.04;
+    // Zeitbasiert: 4 % pro 1/60 s, unabhängig von der Bildwiederholrate
+    const lerp = 1 - Math.pow(0.96, (now - state.lastDrawTs) / (1000 / 60));
+    state.lastDrawTs = now;
+    state.viewportMinMidi += (desiredMin - state.viewportMinMidi) * lerp;
+    state.viewportMaxMidi += (desiredMax - state.viewportMaxMidi) * lerp;
 
     const minMidi = state.viewportMinMidi;
     const maxMidi = state.viewportMaxMidi;
@@ -2032,14 +2041,13 @@ function initApp() {
       ctx.fillText('Jetzt', nowX + 5 * dpr, h - 10 * dpr);
     }
 
-    // Live-Pitch-Kurve: EMA (alpha = 0.20) in MIDI-Halbtönen, abgerundete Leuchtspur (lineWidth = 4) + Bezier-Glättung
+    // Live-Pitch-Kurve: geglättet wie die Live-Anzeige (PitchSmoother), abgerundete Leuchtspur (lineWidth = 4) + Bezier-Glättung
     const trailWindowMs = withTargets ? pastSec * 1000 : 5500;
     const rightMargin = withTargets ? nowX : w * 0.86;
     const { segments, bridges, latestRendered } = buildPitchRenderModel(
       state.pitchTrail,
       now,
-      trailWindowMs,
-      0.20
+      trailWindowMs
     );
 
     const toCanvasPt = (pt) => {
@@ -2082,7 +2090,7 @@ function initApp() {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Kurze Konsonanten-Lücken (<= 110 ms & <= 4 Halbtöne) dünner & leicht transparent überbrücken
+    // Kurze Konsonanten-Lücken (<= 250 ms & <= 4 Halbtöne) dünner & leicht transparent überbrücken
     if (bridges.length > 0) {
       ctx.save();
       ctx.lineWidth = 2.4 * dpr;
@@ -2130,7 +2138,7 @@ function initApp() {
     }
 
     // Klarer, stabiler Positions-Punkt exakt an der "Jetzt"-Linie
-    if (latestRendered && now - latestRendered.ts < 150) {
+    if (latestRendered && now - latestRendered.ts < HOLD_MS) {
       const cPt = toCanvasPt(latestRendered);
       const anchorX = withTargets ? nowX : rightMargin;
       const dotColor = pickColor(cPt);
@@ -2738,6 +2746,7 @@ function initApp() {
         highHz: Number(midiToHz(high).toFixed(2))
       });
       state.profile = saved;
+      state.freeViewCenter = null;
       if (state.octaveAuto && hasTargetNotes()) {
         state.octaveShift = computeAutoOctaveShift(state.activeSong.notes, state.profile);
         updateOctaveButtonUI();

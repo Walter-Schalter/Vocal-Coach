@@ -6,6 +6,7 @@ function clamp(value, min, max) {
 
 const MIN_VOCAL_HZ = 75;   // ca. D2 – strenger Hochpass gegen Plosivlaute (b, d, p)
 const MAX_VOCAL_HZ = 1100; // ca. C#6
+const BREATHY_MAX_DIFF = 0.45; // gelockerte YIN-Schwelle für hauchige Stimme (sonst 0.28)
 
 class VocalDspProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -36,8 +37,8 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     this.candVal = new Float32Array(this.maxCandidates);
     this.candF0 = new Float32Array(this.maxCandidates);
 
-    // Leicht abgesenktes RMS-Gate für weiche Konsonanten (m, n, l, r, w, v)
-    this.noiseFloorDb = -46.0;
+    // Niedriges RMS-Gate, damit auch leises Singen ankommt; Rauschen sortiert YIN aus
+    this.noiseFloorDb = -60.0;
 
     // 5-Frame-Medianfilter in MIDI-Halbtönen (nur gültige Werte), Kontinuitäts-Tracking, 25-ms-Onset & Spike-Rejector
     this.midiBuf = new Float64Array(5);
@@ -318,6 +319,11 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     });
   }
 
+  /** Hauchige Frames gelten nur nahe am zuletzt gesungenen Ton (±2 Halbtöne) – so entstehen keine Oktavfehler. */
+  isNearHistory(f0) {
+    return this.prevVoicedF0 > 0 && Math.abs(12 * Math.log2(f0 / this.prevVoicedF0)) <= 2;
+  }
+
   detectPitchYin() {
     const decFactor = this.decFactor;
     const decSize = this.decSize;
@@ -357,9 +363,10 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       diff[tau] = runningSum > 1e-12 ? (sum * tau) / runningSum : 1;
     }
 
+    const hasHistory = this.prevVoicedF0 > 0 && this.unvoicedGapFrames < 5;
     let candCount = 0;
     for (let tau = minTau + 1; tau < maxTau; tau += 1) {
-      if (diff[tau] < 0.28 && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
+      if (diff[tau] < (hasHistory ? BREATHY_MAX_DIFF : 0.28) && diff[tau] < diff[tau - 1] && diff[tau] <= diff[tau + 1]) {
         while (tau + 1 < maxTau && diff[tau + 1] <= diff[tau]) {
           tau += 1;
         }
@@ -381,7 +388,8 @@ class VocalDspProcessor extends AudioWorkletProcessor {
           Number.isFinite(f0) &&
           f0 >= MIN_VOCAL_HZ &&
           f0 <= MAX_VOCAL_HZ &&
-          candCount < this.maxCandidates
+          candCount < this.maxCandidates &&
+          (diff[tau] < 0.28 || this.isNearHistory(f0))
         ) {
           this.candTau[candCount] = tau;
           this.candVal[candCount] = diff[tau];
@@ -413,7 +421,6 @@ class VocalDspProcessor extends AudioWorkletProcessor {
       return { voiced: false, f0: null, clarity: 0 };
     }
 
-    const hasHistory = this.prevVoicedF0 > 0 && this.unvoicedGapFrames < 5;
     let bestIdx = 0;
     let bestCost = Infinity;
 
@@ -459,7 +466,11 @@ class VocalDspProcessor extends AudioWorkletProcessor {
     const chosenF0 = this.candF0[bestIdx];
     const clarity = clamp(1 - chosenVal, 0, 1);
 
-    const minClarity = hasHistory ? 0.74 : 0.78;
+    const minClarity = !hasHistory
+      ? 0.78
+      : this.isNearHistory(chosenF0)
+        ? 1 - BREATHY_MAX_DIFF
+        : 0.74;
     if (
       clarity < minClarity ||
       !Number.isFinite(chosenF0) ||
