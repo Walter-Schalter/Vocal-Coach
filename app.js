@@ -112,6 +112,11 @@ export function formatStability(pct) {
   return Number.isFinite(pct) ? `${pct} %` : '– (Zu wenig gehaltene Töne)';
 }
 
+/** Liest die Versionsnummer aus dem Quelltext von sw.js (einzige Stelle, an der sie steht). */
+export function parseAppVersion(swSource) {
+  return /CACHE_NAME = 'vocal-coach-cache-v(\d+)'/.exec(swSource)?.[1] ?? null;
+}
+
 export function classifyVocalZone(midi, profile) {
   if (!Number.isFinite(midi) || !profile || !Number.isFinite(profile.passaggioMidi)) {
     return { zone: 'none', label: 'Bereich offen' };
@@ -1034,6 +1039,10 @@ function initApp() {
     activeLyricIndex: -1,
 
     toastTimer: null,
+    appVersion: null, // Version des laufenden Codes
+    swRegistration: null,
+    lastUpdateCheckMs: 0,
+    updateAvailable: false,
     rafId: null
   };
 
@@ -1174,6 +1183,12 @@ function initApp() {
     btnHistClose: $('#btn-hist-close'),
     histSubtitle: $('#hist-subtitle'),
     histBody: $('#hist-body'),
+
+    updateBar: $('#update-bar'),
+    btnUpdateReload: $('#btn-update-reload'),
+    appVersion: $('#app-version'),
+    btnCheckUpdate: $('#btn-check-update'),
+    updateStatus: $('#update-status'),
 
     toast: $('#toast')
   };
@@ -1716,6 +1731,7 @@ function initApp() {
   async function startRecording() {
     if (state.isRecording || state.micBusy) return;
     state.micBusy = true;
+    renderUpdateBar();
     try {
       await ensureAudioPipeline();
       await acquireWakeLock();
@@ -1769,6 +1785,7 @@ function initApp() {
       showToast(err.message || 'Mikrofon konnte nicht gestartet werden.', 7000);
     } finally {
       state.micBusy = false;
+      renderUpdateBar();
     }
   }
 
@@ -1785,6 +1802,7 @@ function initApp() {
       await evaluateTake();
     } finally {
       state.micBusy = false;
+      renderUpdateBar();
     }
   }
 
@@ -2747,6 +2765,7 @@ function initApp() {
     state.calCaptured = { lowMidi: null, passaggioMidi: null, highMidi: null };
 
     if (dom.calModal) dom.calModal.hidden = false;
+    renderUpdateBar();
     updateCalibrationStepUI();
   }
 
@@ -2754,6 +2773,7 @@ function initApp() {
     state.calActive = false;
     state.calCollecting = false;
     if (dom.calModal) dom.calModal.hidden = true;
+    renderUpdateBar();
     stopMicPipeline();
     if (markSkipped && !state.profile.calibrated) {
       localStorage.setItem(LS_ONBOARDING_SKIPPED, '1');
@@ -3413,8 +3433,13 @@ function initApp() {
       syncSpotifyPollingState();
       if (document.visibilityState === 'hidden') {
         handleAppBackgrounded();
+      } else {
+        checkForUpdateQuietly();
       }
     });
+
+    dom.btnUpdateReload?.addEventListener('click', () => window.location.reload());
+    dom.btnCheckUpdate?.addEventListener('click', onCheckUpdateClick);
   }
 
   function populateGeminiModelSelect() {
@@ -3494,12 +3519,76 @@ function initApp() {
     });
   }
 
-  // ─── Service Worker Registrierung (Strict: scope './') ────────────────────
+  // ─── Service Worker Registrierung (Strict: scope './') & App-Updates ──────
+
+  async function fetchAppVersion() {
+    const response = await fetch('./sw.js', { cache: 'no-cache' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return parseAppVersion(await response.text());
+  }
+
+  /** Kommt über denselben Weg wie app.js (Netz oder Offline-Cache) und passt daher zum laufenden Code. */
+  async function initAppVersion() {
+    try {
+      state.appVersion = await fetchAppVersion();
+    } catch {
+      // Ohne Netz und Cache bleibt die Version unbekannt
+    }
+    if (dom.appVersion) dom.appVersion.textContent = `Version ${state.appVersion ?? 'unbekannt'}`;
+  }
+
+  function renderUpdateBar() {
+    if (!dom.updateBar) return;
+    const show = state.updateAvailable && !state.isRecording && !state.micBusy && !state.calActive;
+    if (dom.updateBar.hidden === !show) return;
+    dom.updateBar.hidden = !show;
+    resizeCanvas();
+  }
+
+  /** Nach einem Kaltstart kann der Code schon neu sein, bevor der neue Service Worker übernimmt – dann kein Hinweis. */
+  async function onNewServiceWorker() {
+    await versionReady;
+    const active = await fetchAppVersion().catch(() => null);
+    if (active !== null && active === state.appVersion) return;
+    state.updateAvailable = true;
+    renderUpdateBar();
+  }
+
+  async function checkForUpdateQuietly() {
+    if (!state.swRegistration || Math.abs(Date.now() - state.lastUpdateCheckMs) < 60000) return;
+    state.lastUpdateCheckMs = Date.now();
+    try {
+      await state.swRegistration.update();
+    } catch {
+      // Offline: beim nächsten Öffnen erneut
+    }
+  }
+
+  async function onCheckUpdateClick() {
+    if (dom.updateStatus) dom.updateStatus.textContent = 'Suche…';
+    let message;
+    try {
+      // update() scheitert offline, während fetch dann aus dem Cache antworten würde
+      if (state.swRegistration) await state.swRegistration.update();
+      if ((await fetchAppVersion()) !== state.appVersion) state.updateAvailable = true;
+      message = state.updateAvailable ? 'Neue Version verfügbar' : 'Du hast die neueste Version';
+    } catch {
+      message = 'Keine Verbindung';
+    }
+    if (dom.updateStatus) dom.updateStatus.textContent = message;
+    renderUpdateBar();
+  }
 
   async function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
+    let hadController = Boolean(navigator.serviceWorker.controller);
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController) onNewServiceWorker();
+      hadController = true;
+    });
     try {
-      await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      state.swRegistration = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      await checkForUpdateQuietly();
     } catch (err) {
       console.warn('Service Worker Registrierung fehlgeschlagen:', err);
     }
@@ -3565,6 +3654,8 @@ function initApp() {
 
     state.rafId = requestAnimationFrame(renderLoop);
   }
+
+  const versionReady = initAppVersion();
 
   bootstrap().catch((err) => {
     console.error('Initialisierung fehlgeschlagen:', err);

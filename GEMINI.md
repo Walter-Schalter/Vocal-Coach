@@ -3,6 +3,7 @@
 ## 1. Git-Workflow & PWA-Update-Pflicht (bei JEDER Änderung)
 - **Auto-Commit & Push:** Führe nach jeder abgeschlossenen Code-Änderung automatisch `git add .`, `git commit -m "<prägnante Beschreibung>"` und `git push origin main` aus, damit GitHub Pages sofort aktualisiert wird.
 - **Service-Worker-Version hochzählen:** Erhöhe vor JEDEM Commit zwingend die Versionsnummer in `sw.js` (z. B. `vocal-coach-cache-v4` → `vocal-coach-cache-v5`).
+- **Nur eine Versionsnummer:** Sie steht ausschließlich in `CACHE_NAME` in `sw.js`; die App liest sie von dort für die Anzeige in „Profil & KI“ und die Update-Prüfung.
 - **Sofortige Aktivierung:** `sw.js` muss im `install`-Event `self.skipWaiting()` und im `activate`-Event `self.clients.claim()` ausführen, damit die auf dem Smartphone installierte PWA Updates beim nächsten Öffnen sofort lädt.
 
 ## 2. Strikte Speicher- & Cache-Isolation (Geteilte GitHub-Pages-Origin)

@@ -386,8 +386,25 @@
             Enthält Songs, Stimmprofil und Verlauf – ohne Tonaufnahmen, API-Key und Spotify-Anmeldung. Beim Laden wird nur ergänzt, nichts gelöscht.
           </p>
         </article>
+
+        <!-- App-Version -->
+        <article class="card">
+          <div class="card-head-row">
+            <span class="card-label">App</span>
+            <span id="app-version" class="tiny-meta">Version –</span>
+          </div>
+          <button id="btn-check-update" class="btn-secondary full-width compact-btn" type="button">
+            Nach Update suchen
+          </button>
+          <p id="update-status" class="privacy-note" role="status"></p>
+        </article>
       </div>
     </section>
+
+    <div id="update-bar" class="update-bar" role="status" hidden>
+      <span>Neue Version verfügbar</span>
+      <button id="btn-update-reload" class="btn-primary compact-btn" type="button">Aktualisieren</button>
+    </div>
 
     <!-- UNTERE NAVIGATION (DAUMEN-ZONE: 3 KLARE TABS) -->
     <nav class="bottom-nav" aria-label="Hauptnavigation">

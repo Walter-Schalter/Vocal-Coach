@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as app from '../app.js';
 import * as db from '../db.js';
 import * as ai from '../ai-coach.js';
@@ -283,4 +284,10 @@ test('D17: fehlender Score erscheint als „–“', () => {
   assert.equal(app.formatAiScore(undefined), '–');
   assert.equal(app.formatAiScore(0, ' Pkt'), '0 Pkt');
   assert.equal(app.formatAiScore(85), '85');
+});
+
+test('Update: Versionsnummer ist aus der echten sw.js lesbar', () => {
+  const source = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  assert.match(app.parseAppVersion(source), /^\d+$/);
+  assert.equal(app.parseAppVersion('Not Found'), null);
 });
