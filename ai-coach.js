@@ -192,7 +192,7 @@ export async function requestAiVocalCoaching({
 }) {
   const key = (apiKey || '').trim();
   if (!key) {
-    throw new Error('Bitte hinterlege zuerst deinen Gemini API-Key im Tab „Profil & KI“.');
+    throw new Error('Trage zuerst deinen Gemini-Schlüssel in den Einstellungen ein.');
   }
   if (!audioBlob || audioBlob.size === 0) {
     throw new Error('Keine gültige Gesangsaufnahme für die KI-Analyse vorhanden.');
@@ -271,7 +271,7 @@ export async function requestAiVocalCoaching({
     });
   } catch {
     throw new Error(
-      'Verbindung zur Gemini API fehlgeschlagen. Bitte prüfe deine Internetverbindung.'
+      'Keine Verbindung zum KI-Lehrer. Bitte prüfe dein Internet.'
     );
   }
 
@@ -286,27 +286,27 @@ export async function requestAiVocalCoaching({
 
     if (response.status === 400 || response.status === 401 || response.status === 403) {
       throw new Error(
-        `API-Key oder Anfrage ungültig (${response.status}). Prüfe deinen Gemini API-Key in „Profil & KI“.${apiErrMsg ? ` (${apiErrMsg})` : ''}`
+        `Google lehnt die Anfrage ab (${response.status}). Prüfe deinen Schlüssel unter Einstellungen → KI-Lehrer.${apiErrMsg ? ` (${apiErrMsg})` : ''}`
       );
     }
     if (response.status === 404) {
       throw new Error(
-        `Modell „${targetModel}“ wurde bei Gemini nicht gefunden (404). Wähle in „Profil & KI“ ein anderes Modell.`
+        `Das Modell „${targetModel}“ gibt es nicht. Wähle unter Einstellungen → KI-Lehrer ein anderes.`
       );
     }
     if (response.status === 429) {
       throw new Error(
-        'Gemini-Limit kurzzeitig erreicht (429). Bitte warte ein paar Sekunden oder nutze „gemini-3.5-flash-lite“.'
+        'Zu viele Anfragen. Warte kurz oder wähle unter Einstellungen → KI-Lehrer das Modell „gemini-3.5-flash-lite“.'
       );
     }
-    throw new Error(`Gemini API Fehler (HTTP ${response.status})${apiErrMsg ? `: ${apiErrMsg}` : ''}`);
+    throw new Error(`Der KI-Lehrer meldet einen Fehler (${response.status})${apiErrMsg ? `: ${apiErrMsg}` : ''}`);
   }
 
   const data = await response.json();
   const rawText =
     data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
   if (!rawText.trim()) {
-    throw new Error('Gemini hat keine Coaching-Antwort zurückgegeben.');
+    throw new Error('Der KI-Lehrer hat nicht geantwortet. Bitte versuche es noch einmal.');
   }
 
   const parsed = parseCoachResponse(rawText);

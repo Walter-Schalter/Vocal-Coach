@@ -173,7 +173,7 @@ export function buildSpotifyAuthUrl({ clientId, redirectUri, codeChallenge, stat
 export async function startSpotifyLogin(clientIdInput) {
   const clientId = saveSpotifyClientId(clientIdInput ?? getSpotifyClientId());
   if (!clientId) {
-    throw new Error('Bitte trage zuerst deine Spotify Client ID ein.');
+    throw new Error('Trage zuerst deine Client-ID ein.');
   }
 
   const redirectUri = getSpotifyRedirectUri();
@@ -240,7 +240,7 @@ export async function handleSpotifyRedirectCallback({
     return {
       handled: true,
       ok: false,
-      error: 'Spotify-Sicherheitsprüfung (State) fehlgeschlagen – bitte erneut versuchen.'
+      error: 'Spotify-Anmeldung fehlgeschlagen. Bitte versuche es noch einmal.'
     };
   }
 
@@ -248,7 +248,7 @@ export async function handleSpotifyRedirectCallback({
     return {
       handled: true,
       ok: false,
-      error: 'Spotify-Code-Verifier oder Client ID fehlt.'
+      error: 'Spotify-Anmeldung unvollständig. Bitte verbinde dich noch einmal.'
     };
   }
 
@@ -273,7 +273,7 @@ export async function handleSpotifyRedirectCallback({
     return {
       handled: true,
       ok: false,
-      error: `Spotify-Token-Abruf fehlgeschlagen (HTTP ${response.status}). Prüfe Client ID & Redirect-URI.`
+      error: `Spotify lehnt die Anmeldung ab (${response.status}). Prüfe Client-ID und Adresse.`
     };
   }
 
@@ -314,7 +314,7 @@ export async function refreshSpotifyToken({ fetchImpl = fetch } = {}) {
     throw new Error('Spotify-Sitzung abgelaufen – bitte erneut verbinden.');
   }
   if (!response.ok) {
-    throw new Error(`Spotify-Token-Erneuerung fehlgeschlagen (HTTP ${response.status}).`);
+    throw new Error(`Spotify antwortet gerade nicht (${response.status}).`);
   }
 
   const data = await response.json();

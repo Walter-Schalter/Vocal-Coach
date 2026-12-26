@@ -2,7 +2,7 @@
 
 const CACHE_PREFIX = 'vocal-coach-cache-';
 // Einzige Stelle für die Versionsnummer: Die App liest sie zur Anzeige aus dieser Datei
-const CACHE_NAME = 'vocal-coach-cache-v17';
+const CACHE_NAME = 'vocal-coach-cache-v18';
 
 const PRECACHE_URLS = [
   './',

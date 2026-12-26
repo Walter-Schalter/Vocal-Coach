@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="description" content="Offline-fähiger Mobile-Gesangstrainer mit Live-Tonhöhen-Tracking, 1-Tap-LRCLIB-Lyrics und echtem KI-Audio-Coaching via Gemini.">
+  <meta name="description" content="Gesangstrainer für dein Handy: Tonhöhe live sehen, Songtexte mitlaufen lassen und Tipps vom KI-Lehrer bekommen.">
   <title>StimmCoach – Persönlicher Gesangstrainer</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
@@ -15,6 +15,11 @@
 </head>
 <body>
   <div id="app-shell" class="app-shell">
+    <div id="update-bar" class="update-bar" role="status" hidden>
+      <span>Neue Version verfügbar</span>
+      <button id="btn-update-reload" class="toast-action" type="button">Aktualisieren</button>
+    </div>
+
     <!-- TAB 1: SINGEN (FREI, SONG MIT 1-TAP-SYNC, DRILLS) -->
     <main id="view-sing" class="view active" aria-label="Singen">
       <header class="view-header">
@@ -121,7 +126,7 @@
         <input id="playlist-file-input" type="file" accept=".json,application/json" hidden>
       </div>
 
-      <div class="scroll-list songs-scroll">
+      <div class="scroll-list">
         <div id="lrclib-results-list" class="song-list" hidden></div>
         <div id="saved-songs-list" class="song-list" role="list"></div>
       </div>
@@ -135,215 +140,139 @@
     </section>
 
     <!-- EINSTELLUNGEN (ZAHNRAD) -->
-    <section id="view-profile" class="view" hidden aria-label="Profil und KI">
+    <section id="view-settings" class="view" hidden aria-label="Einstellungen">
       <header class="view-header">
-        <div>
-          <h2 class="page-title">Einstellungen</h2>
-          <p id="profile-status-text" class="view-subtitle">Stimmumfang, Gemini-Key &amp; Verlauf</p>
-        </div>
+        <h2 class="page-title">Einstellungen</h2>
+        <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Einstellungen schließen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
       </header>
 
-      <div class="scroll-list profile-scroll">
-        <!-- Stimmkalibrierung -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Stimmprofil</span>
-            <span id="profile-cal-badge" class="tiny-meta">Standard</span>
-          </div>
-          <strong id="profile-range-label" class="profile-range-title">–</strong>
-
-          <div class="range-bar-wrap" aria-hidden="true">
-            <div class="range-track">
+      <div class="scroll-list">
+        <div class="set-list">
+        <details id="set-voice" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">Stimmprofil</span>
+            <span id="profile-cal-badge" class="set-status">Offen</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p id="profile-status-text" class="note"></p>
+            <div class="range-track" aria-hidden="true">
               <div id="range-fill" class="range-fill"></div>
-              <div id="range-passaggio-mark" class="range-passaggio-mark"></div>
+              <div id="range-passaggio-mark" class="range-mark"></div>
             </div>
-            <div class="range-legend">
-              <span>Tiefer Bereich</span>
-              <span class="cyan-text">Übergang (Passaggio)</span>
-              <span>Hoher Bereich</span>
-            </div>
+            <dl class="metrics">
+              <div><dt>Tief</dt><dd id="profile-low-note">–</dd></div>
+              <div><dt>Übergang</dt><dd id="profile-passaggio-note">–</dd></div>
+              <div><dt>Hoch</dt><dd id="profile-high-note">–</dd></div>
+            </dl>
+            <button id="btn-start-calibration" class="btn-primary" type="button">Stimme messen</button>
           </div>
-
-          <div class="metrics-grid">
-            <div class="metric-box">
-              <span class="metric-label">Tiefer Ton</span>
-              <strong id="profile-low-note" class="metric-value">–</strong>
+        </details>
+        <details id="set-spotify" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">Spotify</span>
+            <span id="spotify-status-badge" class="set-status">Getrennt</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p class="note">Songtext und Noten folgen dem Lied, das in Spotify läuft.</p>
+            <div id="spotify-setup" class="field-stack">
+              <label class="field">
+                <span>Client-ID aus deinem Spotify-Dashboard</span>
+                <input id="spotify-client-id-input" class="text-input" type="text" autocomplete="off">
+              </label>
+              <div class="field">
+                <label for="spotify-redirect-uri">Diese Adresse im Dashboard eintragen</label>
+                <div class="field-row">
+                  <input id="spotify-redirect-uri" class="text-input" type="text" readonly>
+                  <button id="btn-copy-redirect-uri" class="chip-btn" type="button">Kopieren</button>
+                </div>
+              </div>
             </div>
-            <div class="metric-box">
-              <span class="metric-label">Passaggio</span>
-              <strong id="profile-passaggio-note" class="metric-value cyan-text">–</strong>
+            <div id="spotify-timing" class="field" hidden>
+              <label class="field-head" for="spotify-offset-slider">
+                <span>Zeit-Versatz für Kopfhörer</span>
+                <span id="spotify-offset-value">0 ms</span>
+              </label>
+              <input id="spotify-offset-slider" class="range-slider" type="range" min="-1500" max="1500" step="50" value="0">
             </div>
-            <div class="metric-box">
-              <span class="metric-label">Hoher Ton</span>
-              <strong id="profile-high-note" class="metric-value">–</strong>
-            </div>
-          </div>
-
-          <button id="btn-start-calibration" class="btn-secondary full-width compact-btn" type="button">
-            Stimmkalibrierung wiederholen (3 Schritte)
-          </button>
-        </article>
-
-        <!-- Spotify Live-Sync (OAuth 2.0 PKCE + Bluetooth-Offset) -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Spotify Live-Sync</span>
-            <span id="spotify-status-badge" class="tiny-meta">Getrennt</span>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="spotify-client-id-input">Spotify Client ID</label>
-            <input
-              id="spotify-client-id-input"
-              class="text-input"
-              type="text"
-              placeholder="Client ID aus dem Spotify Dashboard…"
-              autocomplete="off"
-            >
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="spotify-redirect-uri">Redirect-URI (im Dashboard eintragen)</label>
-            <div class="key-input-row">
-              <input
-                id="spotify-redirect-uri"
-                class="text-input mono-input"
-                type="text"
-                readonly
-              >
-              <button id="btn-copy-redirect-uri" class="chip-btn" type="button">Kopieren</button>
+            <div class="btn-row">
+              <button id="btn-spotify-disconnect" class="btn-secondary" type="button" hidden>Trennen</button>
+              <button id="btn-spotify-connect" class="btn-primary" type="button">Verbinden</button>
             </div>
           </div>
-
-          <div class="spotify-action-row">
-            <button id="btn-spotify-connect" class="btn-primary full-width compact-btn" type="button">
-              Mit Spotify verbinden
-            </button>
-            <button id="btn-spotify-disconnect" class="btn-secondary full-width compact-btn btn-danger-outline" type="button" hidden>
-              Trennen
-            </button>
-          </div>
-
-          <div class="field-group">
-            <div class="card-head-row">
-              <label class="field-label" for="spotify-offset-slider">Bluetooth- / Sync-Offset</label>
-              <strong id="spotify-offset-value" class="tiny-meta">0 ms</strong>
+        </details>
+        <details id="set-ai" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">KI-Lehrer</span>
+            <span id="gemini-status" class="set-status">Offen</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p class="note">Dein Schlüssel bleibt auf diesem Gerät und geht nur an Google.</p>
+            <div class="field">
+              <div class="field-head">
+                <label for="gemini-key-input">Gemini-Schlüssel</label>
+                <a class="text-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Schlüssel holen</a>
+              </div>
+              <div class="field-row">
+                <input id="gemini-key-input" class="text-input" type="password" autocomplete="off">
+                <button id="btn-toggle-key-vis" class="chip-btn" type="button">Zeigen</button>
+              </div>
             </div>
-            <input
-              id="spotify-offset-slider"
-              class="range-slider"
-              type="range"
-              min="-1500"
-              max="1500"
-              step="50"
-              value="0"
-            >
+            <label class="field">
+              <span>Modell</span>
+              <select id="gemini-model-select" class="text-input"></select>
+            </label>
+            <label id="gemini-custom-model-wrap" class="field" hidden>
+              <span>Name des Modells</span>
+              <input id="gemini-custom-model-input" class="text-input" type="text" autocomplete="off">
+            </label>
+            <button id="btn-save-gemini" class="btn-primary" type="button">Speichern</button>
           </div>
-
-          <p class="privacy-note">
-            Anmeldung per OAuth 2.0 PKCE direkt im Browser (ohne Server). Client ID (<code>vc_spotify_client_id</code>), Tokens (<code>vc_spotify_tokens</code>) und Offset (<code>vc_spotify_offset_ms</code>) bleiben lokal.
-          </p>
-        </article>
-
-        <!-- Gemini API-Einstellungen -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">KI-Gesangslehrer (Gemini API)</span>
-            <a
-              class="inline-link"
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              API-Key holen
-            </a>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="gemini-key-input">Persönlicher Gemini API-Key</label>
-            <div class="key-input-row">
-              <input
-                id="gemini-key-input"
-                class="text-input"
-                type="password"
-                placeholder="AIza…"
-                autocomplete="off"
-              >
-              <button id="btn-toggle-key-vis" class="chip-btn" type="button">Zeigen</button>
-            </div>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="gemini-model-select">Gemini-Modell</label>
-            <select id="gemini-model-select" class="text-input"></select>
-          </div>
-
-          <div id="gemini-custom-model-wrap" class="field-group" hidden>
-            <label class="field-label" for="gemini-custom-model-input">Eigene Modell-ID</label>
-            <input
-              id="gemini-custom-model-input"
-              class="text-input"
-              type="text"
-              placeholder="z. B. gemini-3.8-flash"
-              autocomplete="off"
-            >
-          </div>
-
-          <p class="privacy-note">
-            Dein Key wird ausschließlich lokal in diesem Browser (<code>vc_gemini_api_key</code>) gespeichert und direkt an die Gemini API gesendet.
-          </p>
-
-          <button id="btn-save-gemini" class="btn-primary full-width compact-btn" type="button">
-            KI-Einstellungen speichern
-          </button>
-        </article>
-
-        <!-- Mikrofon-Quelle -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Mikrofon-Quelle</span>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="mic-device-select">Eingabegerät (Bluetooth-Schutz)</label>
-            <select id="mic-device-select" class="text-input">
-              <option value="auto">Automatisch – internes Mikrofon bevorzugen</option>
+        </details>
+        <details id="set-mic" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">Mikrofon</span>
+            <span id="mic-status" class="set-status">Automatisch</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p id="mic-device-hint" class="note"></p>
+            <select id="mic-device-select" class="text-input" aria-label="Mikrofon">
+              <option value="auto">Automatisch (empfohlen)</option>
             </select>
           </div>
-          <p id="mic-device-hint" class="privacy-note">
-            „Automatisch“ lässt Bluetooth-Kopfhörer im Stereo-Modus für Spotify und nutzt das Handy-Mikrofon (<code>vc_mic_device_id</code>).
-          </p>
-        </article>
-
-        <!-- Backup -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Backup</span>
+        </details>
+        <details id="set-backup" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">Backup</span>
+            <span id="backup-status" class="set-status">Nie</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p class="note">Sichert Songs, Stimmprofil und Verlauf, aber keine Tonaufnahmen.</p>
+            <div class="btn-row">
+              <button id="btn-import-backup" class="btn-secondary" type="button">Laden</button>
+              <button id="btn-export-backup" class="btn-primary" type="button">Sichern</button>
+            </div>
+            <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
           </div>
-          <div class="spotify-action-row">
-            <button id="btn-export-backup" class="btn-secondary full-width compact-btn" type="button">
-              Backup speichern
-            </button>
-            <button id="btn-import-backup" class="btn-secondary full-width compact-btn" type="button">
-              Backup laden
-            </button>
+        </details>
+        <details id="set-app" class="set-row" name="settings">
+          <summary>
+            <span class="set-title">App-Version</span>
+            <span id="app-version" class="set-status">–</span>
+            <svg class="set-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="set-body">
+            <p id="update-status" class="note" role="status">Updates kommen von selbst, sobald du online bist.</p>
+            <button id="btn-check-update" class="btn-primary" type="button">Nach Update suchen</button>
           </div>
-          <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
-          <p class="privacy-note">
-            Enthält Songs, Stimmprofil und Verlauf – ohne Tonaufnahmen, API-Key und Spotify-Anmeldung. Beim Laden wird nur ergänzt, nichts gelöscht.
-          </p>
-        </article>
-
-        <!-- App-Version -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">App</span>
-            <span id="app-version" class="tiny-meta">Version –</span>
-          </div>
-          <button id="btn-check-update" class="btn-secondary full-width compact-btn" type="button">
-            Nach Update suchen
-          </button>
-          <p id="update-status" class="privacy-note" role="status"></p>
-        </article>
+        </details>
+        </div>
       </div>
     </section>
 
@@ -355,39 +284,25 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.8-1.17l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.09 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.17-2.8l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
           </button>
       </header>
+      <div class="list-head">
+        <span id="history-count" class="view-subtitle" role="status"></span>
+        <button id="btn-history-select" class="chip-btn" type="button" hidden>Auswählen</button>
+        <button id="btn-history-cancel" class="chip-btn" type="button" hidden>Abbrechen</button>
+      </div>
       <div class="scroll-list">
-        <!-- Fortschritts-Historie -->
-        <article class="card">
-          <div class="card-head-row">
-            <span class="card-label">Fortschritts-Historie</span>
-            <span id="history-count" class="tiny-meta">0</span>
-            <button id="btn-history-select" class="btn-secondary history-btn" type="button" hidden>Auswählen</button>
-          </div>
-          <div id="history-list" class="history-list">
-            <p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>
-          </div>
-          <button id="btn-history-more" class="btn-secondary full-width history-btn" type="button" hidden>Mehr anzeigen</button>
-          <div id="history-select-bar" class="history-select-bar" role="group" aria-label="Aufnahmen auswählen" hidden>
-            <p id="history-select-info" class="tiny-meta" role="status"></p>
-            <div class="spotify-action-row">
-              <button id="btn-history-all" class="btn-secondary history-btn" type="button">Alle</button>
-              <button id="btn-history-cancel" class="btn-secondary history-btn" type="button">Abbrechen</button>
-              <button id="btn-history-delete" class="btn-secondary history-btn btn-danger-outline" type="button" disabled>Löschen (0)</button>
-            </div>
-          </div>
-        </article>
+        <div id="history-list" class="song-list"></div>
+        <button id="btn-history-more" class="btn-secondary" type="button" hidden>Mehr anzeigen</button>
+      </div>
+      <div id="history-select-bar" class="btn-row select-bar" role="group" aria-label="Auswahl" hidden>
+        <button id="btn-history-all" class="btn-secondary" type="button">Alle</button>
+        <button id="btn-history-delete" class="btn-primary" type="button" disabled>Löschen (0)</button>
       </div>
     </section>
-
-    <div id="update-bar" class="update-bar" role="status" hidden>
-      <span>Neue Version verfügbar</span>
-      <button id="btn-update-reload" class="btn-primary compact-btn" type="button">Aktualisieren</button>
-    </div>
 
     <!-- UNTERE NAVIGATION (DAUMEN-ZONE: 3 KLARE TABS) -->
     <nav class="bottom-nav" aria-label="Hauptnavigation">
       <button type="button" class="nav-btn active" data-tab="sing" aria-current="page">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
           <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
           <line x1="12" y1="19" x2="12" y2="22"/>
@@ -395,7 +310,7 @@
         <span>Singen</span>
       </button>
       <button type="button" class="nav-btn" data-tab="songs">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M9 18V5l12-2v13"/>
           <circle cx="6" cy="18" r="3"/>
           <circle cx="18" cy="16" r="3"/>
@@ -403,7 +318,7 @@
         <span>Songs</span>
       </button>
       <button type="button" class="nav-btn" data-tab="history">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7.5V12l3 2"/>
         </svg>
         <span>Verlauf</span>
@@ -411,143 +326,78 @@
     </nav>
   </div>
 
-  <!-- MODAL 1: 3-SCHRITTE STIMMKALIBRIERUNG -->
+  <!-- DIALOG 1: STIMME MESSEN (3 SCHRITTE) -->
   <div id="calibration-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="cal-title">
     <div class="modal-sheet">
       <div class="modal-top">
-        <span id="cal-step-badge" class="status-pill">Schritt 1 von 3</span>
-        <button id="btn-cal-skip" class="chip-btn" type="button">Später einrichten</button>
-      </div>
-
-      <h2 id="cal-title" class="modal-title">Bequemer tiefer Ton</h2>
-      <p id="cal-instruction" class="modal-desc">
-        Summe oder singe ca. 2–3 Sekunden lang einen entspannten, tiefen Ton (z. B. ein lockeres „Mmm“).
-      </p>
-
-      <div class="cal-meter-card">
-        <div class="cal-live-readout">
-          <strong id="cal-live-note" class="cal-note">Bereit</strong>
-          <span id="cal-live-hz" class="tiny-meta">Mikrofon wartet…</span>
+        <div class="view-heading">
+          <p id="cal-step-badge" class="view-subtitle">Schritt 1 von 3</p>
+          <h2 id="cal-title" class="sheet-title">Tiefer Ton</h2>
         </div>
-        <div class="cal-progress-track">
-          <div id="cal-progress-fill" class="cal-progress-fill"></div>
-        </div>
-        <p id="cal-status-hint" class="cal-status-hint">
-          Tippe unten auf „Messung starten“, sobald es ruhig um dich herum ist.
-        </p>
+        <button id="btn-cal-skip" class="chip-btn" type="button">Später</button>
       </div>
-
-      <div class="cal-steps-dots" aria-hidden="true">
-        <span class="step-dot active" data-cal-dot="1"></span>
-        <span class="step-dot" data-cal-dot="2"></span>
-        <span class="step-dot" data-cal-dot="3"></span>
+      <p id="cal-instruction" class="sheet-text"></p>
+      <div class="cal-readout" aria-hidden="true">
+        <span id="cal-live-note" class="big-value">–</span>
+        <span id="cal-live-hz" class="view-subtitle"></span>
       </div>
-
-      <div class="modal-thumb-actions">
-        <button id="btn-cal-action" class="btn-primary full-width" type="button">
-          Messung starten
-        </button>
-      </div>
+      <div class="progress-track"><div id="cal-progress-fill" class="progress-fill"></div></div>
+      <p id="cal-status-hint" class="note" role="status"></p>
+      <button id="btn-cal-action" class="btn-primary" type="button">Messung starten</button>
     </div>
   </div>
 
-  <!-- MODAL 2: POST-TAKE AUSWERTUNG & KI-AUDIO-COACH -->
+  <!-- DIALOG 2: AUSWERTUNG NACH DER AUFNAHME -->
   <div id="take-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="take-modal-title">
-    <div class="modal-sheet take-sheet">
+    <div class="modal-sheet">
       <div class="modal-top">
-        <span id="take-mode-badge" class="status-pill status-good">Aufnahme fertig</span>
-        <button id="btn-take-close" class="chip-btn" type="button">Schließen</button>
-      </div>
-
-      <h2 id="take-modal-title" class="modal-title">Take-Auswertung</h2>
-      <p id="take-song-subtitle" class="view-subtitle"></p>
-      <p id="take-not-saved" class="take-not-saved" role="status" hidden></p>
-
-      <!-- Trockene Audio-Wiedergabe -->
-      <div class="card">
-        <span class="card-label">Eigene Stimme trocken anhören</span>
-        <audio id="take-audio-player" controls playsinline></audio>
-        <p id="take-audio-empty" class="tiny-meta" hidden>
-          Für diesen Take liegt keine Audio-Datei vor.
-        </p>
-      </div>
-
-      <!-- Objektive Messwerte -->
-      <div class="metrics-grid">
-        <div class="metric-box">
-          <span class="metric-label">Ton-Stabilität</span>
-          <strong id="take-stability-val" class="metric-value">–</strong>
+        <div class="view-heading">
+          <h2 id="take-modal-title" class="sheet-title">Deine Aufnahme</h2>
+          <p id="take-song-subtitle" class="view-subtitle"></p>
         </div>
-        <div class="metric-box">
-          <span class="metric-label">Tonumfang</span>
-          <strong id="take-range-val" class="metric-value">–</strong>
-        </div>
-        <div class="metric-box">
-          <span class="metric-label">Abgesackte Enden</span>
-          <strong id="take-sag-val" class="metric-value">0</strong>
-        </div>
-      </div>
-
-      <!-- KI-Gesangslehrer Button & Ergebnis -->
-      <button id="btn-ask-ai" class="btn-primary full-width" type="button">
-        KI-Gesangslehrer fragen
-      </button>
-
-      <div id="take-ai-error" class="ai-error-box" hidden>
-        <p id="take-ai-error-text" class="ai-error-text"></p>
-        <button id="btn-ai-goto-profile" class="chip-btn" type="button">
-          Zu Profil &amp; KI
+        <button id="btn-take-close" class="icon-btn" type="button" aria-label="Schließen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
         </button>
       </div>
-
-      <section id="take-ai-result" class="ai-result-card" hidden aria-label="KI-Gesangscoaching">
-        <div class="ai-score-row">
-          <div>
-            <span class="card-label">KI-Gesamt-Score</span>
-            <p id="ai-summary-text" class="ai-summary-text"></p>
-          </div>
-          <strong id="ai-score-badge" class="ai-score-big">0</strong>
+      <p id="take-not-saved" class="sheet-text" role="status" hidden></p>
+      <audio id="take-audio-player" controls playsinline aria-label="Aufnahme anhören"></audio>
+      <p id="take-audio-empty" class="note" hidden>Zu dieser Aufnahme gibt es keinen Ton.</p>
+      <div id="take-metrics"></div>
+      <section id="take-ai-result" class="feedback" hidden aria-label="Rückmeldung vom KI-Lehrer"></section>
+      <div id="take-ai-error" class="ai-error" role="alert" hidden>
+        <p id="take-ai-error-text" class="sheet-text"></p>
+        <button id="btn-ai-goto-settings" class="chip-btn" type="button">Einstellungen</button>
+      </div>
+      <div class="sheet-actions">
+        <button id="btn-ask-ai" class="btn-primary" type="button">KI-Lehrer fragen</button>
+        <div class="btn-row">
+          <button id="btn-take-delete" class="btn-secondary" type="button" hidden>Löschen</button>
+          <button id="btn-take-retry" class="btn-secondary" type="button">Neue Aufnahme</button>
         </div>
-
-        <div class="ai-block">
-          <strong class="ai-block-title good-text">1. Was gut saß</strong>
-          <ul id="ai-strengths-list" class="ai-list"></ul>
-        </div>
-
-        <div class="ai-block">
-          <strong class="ai-block-title warn-text">2. Größte Baustellen</strong>
-          <ul id="ai-improvements-list" class="ai-list"></ul>
-        </div>
-
-        <div class="ai-block exercise-box">
-          <strong class="ai-block-title cyan-text">3. Konkrete Übung für den nächsten Take</strong>
-          <p id="ai-exercise-text" class="ai-exercise-text"></p>
-        </div>
-      </section>
-
-      <button id="btn-take-delete" class="btn-secondary full-width history-btn btn-danger-outline" type="button" hidden>Löschen</button>
-      <div class="modal-thumb-actions two-col">
-        <button id="btn-take-dismiss" class="btn-secondary" type="button">Fertig</button>
-        <button id="btn-take-retry" class="btn-primary" type="button">Neuer Take</button>
       </div>
     </div>
   </div>
 
-  <!-- MODAL 3: GESPEICHERTES KI-FEEDBACK AUS HISTORIE -->
+  <!-- DIALOG 3: AUFNAHME AUS DEM VERLAUF -->
   <div id="history-detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="hist-title">
     <div class="modal-sheet">
       <div class="modal-top">
-        <h2 id="hist-title" class="modal-title">Gespeicherte Auswertung</h2>
-        <button id="btn-hist-close" class="chip-btn" type="button">Schließen</button>
+        <div class="view-heading">
+          <h2 id="hist-title" class="sheet-title"></h2>
+          <p id="hist-subtitle" class="view-subtitle"></p>
+        </div>
+        <button id="btn-hist-close" class="icon-btn" type="button" aria-label="Schließen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
       </div>
-      <p id="hist-subtitle" class="view-subtitle"></p>
-      <div id="hist-body" class="hist-body"></div>
+      <div id="hist-body" class="feedback"></div>
+      <button id="btn-hist-delete" class="btn-secondary" type="button">Löschen</button>
     </div>
   </div>
 
   <div id="toast" class="toast" hidden role="status" aria-live="polite">
     <span id="toast-text"></span>
-    <button id="btn-toast-undo" class="toast-undo" type="button" hidden>Rückgängig</button>
+    <button id="btn-toast-undo" class="toast-action" type="button" hidden>Rückgängig</button>
   </div>
 
   <script type="module" src="./app.js"></script>

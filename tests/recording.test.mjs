@@ -34,7 +34,7 @@ const el = (selector) => {
   if (!elements.has(selector)) elements.set(selector, new FakeElement());
   return elements.get(selector);
 };
-const navButtons = ['sing', 'songs', 'profile'].map((tab) => {
+const navButtons = ['sing', 'songs', 'history'].map((tab) => {
   const btn = new FakeElement();
   btn.dataset.tab = tab;
   return btn;
@@ -105,7 +105,7 @@ await import('../app.js');
 await wait(50);
 
 const record = el('#btn-record-toggle');
-const [navSing, navSongs, navProfile] = navButtons;
+const [navSing, navSongs, navHistory] = navButtons;
 const takes = () => stores.sessions.size;
 
 // Take-Länge ohne echtes Warten: Uhr vorstellen, dazu auf Wunsch gesungene Frames einspeisen
@@ -134,7 +134,7 @@ test('C13/C14: Doppeltipp öffnet ein Mikrofon, Take steht sofort im Verlauf', a
   await wait(60);
   assert.equal(liveStreams(), 0);
   assert.equal(takes(), 1);
-  assert.equal(el('#history-count').textContent, '1');
+  assert.equal(el('#history-count').textContent, '1 Aufnahme');
   assert.match(el('#history-list').innerHTML, /data-session-id="1"/);
 });
 
@@ -164,7 +164,7 @@ test('C15: Kalibrierung öffnen beendet zuerst die Aufnahme', async () => {
 
 test('C14/C15: Tab-Wechsel während des Mikrofon-Starts lässt kein Mikrofon offen', async () => {
   record.click();
-  navProfile.click();
+  navHistory.click();
   await wait(60);
   assert.equal(liveStreams(), 0);
   assert.equal(takes(), 3);

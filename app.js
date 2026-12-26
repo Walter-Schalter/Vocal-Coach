@@ -44,6 +44,7 @@ const LS_LAST_SONG = 'vc_last_song_id';
 const LS_ONBOARDING_SKIPPED = 'vc_onboarding_skipped';
 const LS_RECAL_ASKED = 'vc_recalibration_asked';
 const LS_MIC_DEVICE_ID = 'vc_mic_device_id';
+const LS_LAST_BACKUP = 'vc_last_backup_at';
 const MIC_AUTO_VALUE = 'auto';
 const BLUETOOTH_MIC_LABEL_RE = /bluetooth|headset|hands-?free|\bsco\b|earbuds|\bbuds\b|airpods/i;
 
@@ -111,7 +112,7 @@ export function formatAiScore(score, unit = '') {
 
 /** Stabilität als Text; null = zu wenig gehaltene Töne für eine ehrliche Aussage. */
 export function formatStability(pct) {
-  return Number.isFinite(pct) ? `${pct} %` : '– (Zu wenig gehaltene Töne)';
+  return Number.isFinite(pct) ? `${pct} %` : '–';
 }
 
 /** Grund, warum ein Take nicht gespeichert wird, oder null. */
@@ -449,7 +450,7 @@ export async function searchLrclib(query, fetchImpl = fetch) {
   });
 
   if (!response.ok) {
-    throw new Error(`LRCLIB-Abfrage fehlgeschlagen (HTTP ${response.status}).`);
+    throw new Error(`Songsuche fehlgeschlagen (${response.status}).`);
   }
 
   const data = await response.json();
@@ -537,7 +538,6 @@ export class TakeAnalyzer {
     this.noteChangeCents = options.noteChangeCents ?? 70;
     this.maxTransitionMs = options.maxTransitionMs ?? 400;
     this.resettleMs = options.resettleMs ?? 700;
-    this.minHintHoldMs = options.minHintHoldMs ?? 2500;
     this.reset();
   }
 
@@ -553,13 +553,6 @@ export class TakeAnalyzer {
     this.tracker = new HeldToneTracker();
     this._resetPhrase();
     this.saggingPhrases = 0;
-    this.lastSagEvent = null;
-    this.activeHint = {
-      text: 'Singe frei los oder starte eine Übung – deine Linie zeigt dir sofort jede Schwankung.',
-      severity: 'neutral',
-      shownAt: 0,
-      lockedUntil: 0
-    };
   }
 
   _resetPhrase() {
@@ -569,7 +562,6 @@ export class TakeAnalyzer {
     this.heldMidi = null; // aktueller Bezugston für die Stabilität
     this.noteMidi = null; // Tonhöhe, mit der die aktuelle Note begonnen hat
     this.pendingFrames = []; // noch nicht bewertete Frames abseits des Bezugstons
-    this.steadyRunMs = 0;
   }
 
   /** Absacken der laufenden Phrase in Cent gegenüber der gehaltenen letzten Note (0 = nicht abgesackt). */
@@ -580,17 +572,8 @@ export class TakeAnalyzer {
     return cents >= this.sagCentsThreshold && cents <= this.sagCentsMax ? cents : 0;
   }
 
-  _endPhrase(endTs) {
-    const cents = this._phraseSagCents();
-    if (cents > 0) {
-      this.saggingPhrases += 1;
-      this.lastSagEvent = { ts: endTs, cents };
-      this._setHint(
-        'Spannung bis nach der letzten Silbe halten – Ton ist am Ende abgesackt.',
-        'warn',
-        endTs
-      );
-    }
+  _endPhrase() {
+    if (this._phraseSagCents() > 0) this.saggingPhrases += 1;
     this._resetPhrase();
   }
 
@@ -613,7 +596,7 @@ export class TakeAnalyzer {
       this.judgedFrames += this.pendingFrames.length + 1;
       this.stableFrames += this._toneCredit(avg);
       this.pendingFrames = [];
-      return true;
+      return;
     }
 
     const pending = this.pendingFrames;
@@ -631,7 +614,7 @@ export class TakeAnalyzer {
       this._startTone(isFlatNote ? flatMidi : avg);
       this.noteMidi = this.heldMidi;
       if (isFlatNote) this.tracker.restartOnFlat();
-      return true;
+      return;
     }
 
     if (offToneMs >= this.resettleMs) {
@@ -645,12 +628,11 @@ export class TakeAnalyzer {
         if (isNewNote) this.noteMidi = this.heldMidi;
         this.judgedFrames += settled.length;
         for (const p of settled) this.stableFrames += this._toneCredit(p.avg);
-        return true;
+        return;
       }
       pending.shift();
       this.judgedFrames += 1;
     }
-    return false;
   }
 
   /** Tonumfang: nur Tonhöhen, die ~100 ms innerhalb eines Halbtons gehalten werden (keine Einzel-Ausreißer). */
@@ -660,21 +642,6 @@ export class TakeAnalyzer {
     const held = medianOf(midis);
     if (this.minMidi === null || held < this.minMidi) this.minMidi = held;
     if (this.maxMidi === null || held > this.maxMidi) this.maxMidi = held;
-  }
-
-  _setHint(text, severity, nowTs) {
-    if (
-      nowTs < this.activeHint.lockedUntil &&
-      !(severity === 'warn' && this.activeHint.severity !== 'warn')
-    ) {
-      return;
-    }
-    this.activeHint = {
-      text,
-      severity,
-      shownAt: nowTs,
-      lockedUntil: nowTs + this.minHintHoldMs
-    };
   }
 
   pushFrame(frame) {
@@ -689,13 +656,12 @@ export class TakeAnalyzer {
       this.phraseStartTs !== null &&
       ts - this.lastVoicedTs >= this.silenceThresholdMs
     ) {
-      this._endPhrase(isVoiced ? this.lastVoicedTs + this.silenceThresholdMs : ts);
+      this._endPhrase();
     }
     if (!isVoiced) return;
 
     this.voicedFrames += 1;
     const rawMidi = Number.isFinite(frame.rawMidi) ? frame.rawMidi : midi;
-    const dt = this.phraseStartTs !== null ? Math.max(0, ts - this.lastVoicedTs) : 0;
     if (this.phraseStartTs === null) this.phraseStartTs = ts;
     this.lastVoicedTs = ts;
 
@@ -703,31 +669,7 @@ export class TakeAnalyzer {
     while (this.tailFrames[0].ts <= ts - 120) this.tailFrames.shift();
     this._updateRange(ts);
 
-    if (this._judgeStability(rawMidi, ts)) {
-      this.steadyRunMs += dt;
-      if (this.steadyRunMs >= 1800) {
-        this._setHint('Sehr ruhige, stabile Tonführung – genau so weitertragen.', 'good', ts);
-      }
-    } else {
-      this.steadyRunMs = Math.max(0, this.steadyRunMs - dt * 0.5);
-    }
-
-    if (ts >= this.activeHint.lockedUntil && this.activeHint.severity !== 'neutral' && this.steadyRunMs < 1500) {
-      this._setHint('Achte auf gleichmäßigen Atemfluss und ruhige Phrasenenden.', 'neutral', ts);
-    }
-  }
-
-  getLiveBannerHint(nowTs = Date.now()) {
-    if (nowTs >= this.activeHint.lockedUntil && this.activeHint.severity === 'warn') {
-      return {
-        text: 'Achte auf gleichmäßigen Atemfluss bis zum Ende jeder Zeile.',
-        severity: 'neutral'
-      };
-    }
-    return {
-      text: this.activeHint.text,
-      severity: this.activeHint.severity
-    };
+    this._judgeStability(rawMidi, ts);
   }
 
   getSummary(endTs = Date.now()) {
@@ -980,6 +922,7 @@ function initApp() {
 
   const state = {
     activeTab: 'sing',
+    tabBeforeSettings: 'sing',
     drillMode: 'sing', // 'sing' | 'hold' | 'slide'
     profile: { ...DEFAULT_PROFILE },
     songs: [],
@@ -1069,9 +1012,10 @@ function initApp() {
       sing: $('#view-sing'),
       songs: $('#view-songs'),
       history: $('#view-history'),
-      profile: $('#view-profile')
+      settings: $('#view-settings')
     },
     settingsBtns: $$('[data-open-settings]'),
+    btnCloseSettings: $('#btn-close-settings'),
     navBtns: $$('.nav-btn[data-tab]'),
     segBtns: $$('.seg-btn[data-drill-mode]'),
     singTitle: $('#sing-title'),
@@ -1113,7 +1057,7 @@ function initApp() {
     songsCountText: $('#songs-count-text'),
     btnCloseLrclib: $('#btn-close-lrclib'),
     lrclibResultsList: $('#lrclib-results-list'),
-    songsScroll: $('.songs-scroll'),
+    songsScroll: $('#view-songs .scroll-list'),
     savedSongsList: $('#saved-songs-list'),
     playlistFileInput: $('#playlist-file-input'),
     btnImportPlaylist: $('#btn-import-playlist'),
@@ -1122,7 +1066,6 @@ function initApp() {
 
     profileStatusText: $('#profile-status-text'),
     profileCalBadge: $('#profile-cal-badge'),
-    profileRangeLabel: $('#profile-range-label'),
     rangeFill: $('#range-fill'),
     rangePassaggioMark: $('#range-passaggio-mark'),
     profileLowNote: $('#profile-low-note'),
@@ -1130,6 +1073,9 @@ function initApp() {
     profileHighNote: $('#profile-high-note'),
     btnStartCalibration: $('#btn-start-calibration'),
 
+    spotifyRow: $('#set-spotify'),
+    spotifySetup: $('#spotify-setup'),
+    spotifyTiming: $('#spotify-timing'),
     spotifyStatusBadge: $('#spotify-status-badge'),
     spotifyClientIdInput: $('#spotify-client-id-input'),
     spotifyRedirectUri: $('#spotify-redirect-uri'),
@@ -1139,14 +1085,18 @@ function initApp() {
     spotifyOffsetSlider: $('#spotify-offset-slider'),
     spotifyOffsetValue: $('#spotify-offset-value'),
 
+    aiRow: $('#set-ai'),
+    geminiStatus: $('#gemini-status'),
     geminiKeyInput: $('#gemini-key-input'),
     btnToggleKeyVis: $('#btn-toggle-key-vis'),
     geminiModelSelect: $('#gemini-model-select'),
     geminiCustomModelWrap: $('#gemini-custom-model-wrap'),
     geminiCustomModelInput: $('#gemini-custom-model-input'),
     btnSaveGemini: $('#btn-save-gemini'),
+    micStatus: $('#mic-status'),
     micDeviceSelect: $('#mic-device-select'),
     micDeviceHint: $('#mic-device-hint'),
+    backupStatus: $('#backup-status'),
     btnExportBackup: $('#btn-export-backup'),
     btnImportBackup: $('#btn-import-backup'),
     backupFileInput: $('#backup-file-input'),
@@ -1155,7 +1105,6 @@ function initApp() {
     btnHistorySelect: $('#btn-history-select'),
     btnHistoryMore: $('#btn-history-more'),
     historySelectBar: $('#history-select-bar'),
-    historySelectInfo: $('#history-select-info'),
     btnHistoryAll: $('#btn-history-all'),
     btnHistoryCancel: $('#btn-history-cancel'),
     btnHistoryDelete: $('#btn-history-delete'),
@@ -1169,35 +1118,27 @@ function initApp() {
     calLiveHz: $('#cal-live-hz'),
     calProgressFill: $('#cal-progress-fill'),
     calStatusHint: $('#cal-status-hint'),
-    calDots: $$('[data-cal-dot]'),
     btnCalAction: $('#btn-cal-action'),
 
     takeModal: $('#take-modal'),
-    takeModeBadge: $('#take-mode-badge'),
     btnTakeClose: $('#btn-take-close'),
     takeSongSubtitle: $('#take-song-subtitle'),
     takeAudioPlayer: $('#take-audio-player'),
     takeAudioEmpty: $('#take-audio-empty'),
-    takeStabilityVal: $('#take-stability-val'),
-    takeRangeVal: $('#take-range-val'),
-    takeSagVal: $('#take-sag-val'),
+    takeMetrics: $('#take-metrics'),
     btnAskAi: $('#btn-ask-ai'),
     takeAiError: $('#take-ai-error'),
     takeAiErrorText: $('#take-ai-error-text'),
-    btnAiGotoProfile: $('#btn-ai-goto-profile'),
+    btnAiGotoSettings: $('#btn-ai-goto-settings'),
     takeAiResult: $('#take-ai-result'),
-    aiSummaryText: $('#ai-summary-text'),
-    aiScoreBadge: $('#ai-score-badge'),
-    aiStrengthsList: $('#ai-strengths-list'),
-    aiImprovementsList: $('#ai-improvements-list'),
-    aiExerciseText: $('#ai-exercise-text'),
-    btnTakeDismiss: $('#btn-take-dismiss'),
     btnTakeRetry: $('#btn-take-retry'),
     btnTakeDelete: $('#btn-take-delete'),
     takeNotSaved: $('#take-not-saved'),
 
     historyDetailModal: $('#history-detail-modal'),
     btnHistClose: $('#btn-hist-close'),
+    histTitle: $('#hist-title'),
+    btnHistDelete: $('#btn-hist-delete'),
     histSubtitle: $('#hist-subtitle'),
     histBody: $('#hist-body'),
 
@@ -1247,6 +1188,7 @@ function initApp() {
     if (!dom.views[tabName]) return;
     if (tabName !== state.activeTab) finishActiveRecording();
     if (state.selectedSessionIds) setHistorySelection(null);
+    if (tabName === 'settings' && state.activeTab !== 'settings') state.tabBeforeSettings = state.activeTab;
     state.activeTab = tabName;
     for (const [key, view] of Object.entries(dom.views)) {
       if (!view) continue;
@@ -1262,16 +1204,21 @@ function initApp() {
       } else {
         btn.removeAttribute('aria-current');
       }
-      btn.setAttribute('aria-selected', String(active));
     }
-    if (tabName === 'profile') {
-      renderProfileView();
+    if (tabName === 'settings') {
+      renderSettingsView();
     } else if (tabName === 'history') {
       renderHistory();
     } else if (tabName === 'songs') {
       renderSavedSongs();
     }
     syncSpotifyPollingState();
+  }
+
+  /** Einstellungen öffnen, auf Wunsch gleich mit aufgeklappter Zeile. */
+  function openSettings(row = null) {
+    switchTab('settings');
+    if (row) row.open = true;
   }
 
   // ─── Wake Lock ────────────────────────────────────────────────────────────
@@ -1469,7 +1416,7 @@ function initApp() {
     const stored = getStoredMicDeviceId();
     const inputs = (devices || []).filter((d) => d.deviceId && d.deviceId !== 'communications');
     const options = [
-      `<option value="${MIC_AUTO_VALUE}">Automatisch – internes Mikrofon bevorzugen</option>`
+      `<option value="${MIC_AUTO_VALUE}">Automatisch (empfohlen)</option>`
     ];
     inputs.forEach((d, i) => {
       const label = d.label || `Mikrofon ${i + 1}`;
@@ -1483,9 +1430,10 @@ function initApp() {
     if (select.value !== stored) select.value = MIC_AUTO_VALUE;
     if (dom.micDeviceHint) {
       dom.micDeviceHint.textContent = inputs.some((d) => d.label)
-        ? '„Automatisch“ lässt Bluetooth-Kopfhörer in Stereo – dein Handy-Mikrofon nimmt auf.'
+        ? 'Automatisch nimmt mit dem Handy auf, damit Bluetooth-Kopfhörer gut klingen.'
         : 'Die Namen der Mikrofone erscheinen nach der ersten Aufnahme.';
     }
+    if (dom.micStatus) dom.micStatus.textContent = stored === MIC_AUTO_VALUE ? 'Automatisch' : 'Manuell';
   }
 
   async function initMicDeviceUI() {
@@ -1866,7 +1814,7 @@ function initApp() {
       dom.takeNotSaved.hidden = Boolean(state.currentTakeSessionId);
       dom.takeNotSaved.textContent = `Nicht gespeichert (${rejectReason || 'Fehler beim Speichern'})`;
     }
-    openTakeModal(summary, modeLabels[state.drillMode] || 'Gesangs-Take');
+    openTakeModal(summary);
   }
 
   /** Songtext und Ziel-Töne zurück auf 0:00. */
@@ -2468,7 +2416,7 @@ function initApp() {
   async function runLrclibSearch(query) {
     const clean = String(query || '').trim();
     if (!clean) {
-      showToast('Bitte Songtitel oder Artist eingeben.');
+      showToast('Gib einen Song oder Künstler ein');
       return;
     }
 
@@ -2590,10 +2538,21 @@ function initApp() {
       link.download = `stimmcoach-backup-${new Date().toLocaleDateString('sv-SE')}.json`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
-      showToast('Backup wird heruntergeladen.');
+      localStorage.setItem(LS_LAST_BACKUP, String(Date.now()));
+      renderBackupStatus();
+      showToast('Backup wird heruntergeladen');
     } catch (err) {
       console.error('Backup-Export fehlgeschlagen:', err);
       showToast('Backup konnte nicht erstellt werden.');
+    }
+  }
+
+  function renderBackupStatus() {
+    const ts = Number(localStorage.getItem(LS_LAST_BACKUP));
+    if (dom.backupStatus) {
+      dom.backupStatus.textContent = ts
+        ? new Date(ts).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' })
+        : 'Nie';
     }
   }
 
@@ -2611,7 +2570,7 @@ function initApp() {
       state.freeViewCenter = null;
       await selectSong(state.activeSong?.id);
       renderSavedSongs();
-      renderProfileView();
+      renderSettingsView();
       renderHistory();
       showToast(`Backup geladen: ${result.newSongs} neue Songs, ${result.newSessions} neue Aufnahmen.`);
     } catch (err) {
@@ -2690,19 +2649,17 @@ function initApp() {
 
   const CAL_STEPS = {
     1: {
-      badge: 'Schritt 1 von 3 · Tiefer Bereich',
-      title: 'Bequemer tiefer Ton',
-      instruction: 'Summe oder singe ca. 2,5 Sekunden lang einen entspannten tiefen Ton auf „Mmm“ – ohne zu brummen oder zu drücken.'
+      title: 'Tiefer Ton',
+      instruction: 'Summe 3 Sekunden lang einen bequemen tiefen Ton auf „Mmm“.'
     },
     2: {
-      badge: 'Schritt 2 von 3 · Übergangszone',
-      title: 'Übergangszone (Passaggio)',
-      instruction: 'Singe einen bequemen mittleren Ton und gleite langsam hoch. Hör genau dort auf, wo deine Stimme leichter in die Kopfstimme wechseln will, und tippe dann auf „Fertig“ (höchstens 10 Sekunden).'
+      title: 'Übergang',
+      instruction:
+        'Gleite von einem mittleren Ton langsam hoch. Tippe auf „Fertig“, sobald deine Stimme leichter wird und umspringen will.'
     },
     3: {
-      badge: 'Schritt 3 von 3 · Hoher Bereich',
-      title: 'Lockere Kopfstimme',
-      instruction: 'Singe ca. 2,5 Sekunden einen leichten, entspannten hohen Ton auf „Uh“ oder „Oh“ – ohne Pressen.'
+      title: 'Hoher Ton',
+      instruction: 'Singe 3 Sekunden lang einen lockeren hohen Ton auf „Uh“, ohne zu drücken.'
     }
   };
 
@@ -2714,6 +2671,8 @@ function initApp() {
     state.calCollector = null;
     state.calCaptured = { lowMidi: null, passaggioMidi: null, highMidi: null };
 
+    if (dom.calLiveNote) dom.calLiveNote.textContent = '–';
+    if (dom.calLiveHz) dom.calLiveHz.textContent = '';
     if (dom.calModal) dom.calModal.hidden = false;
     renderUpdateBar();
     updateCalibrationStepUI();
@@ -2732,25 +2691,20 @@ function initApp() {
 
   function updateCalibrationStepUI() {
     const info = CAL_STEPS[state.calStep];
-    if (dom.calStepBadge) dom.calStepBadge.textContent = info.badge;
+    if (dom.calStepBadge) dom.calStepBadge.textContent = `Schritt ${state.calStep} von 3`;
     if (dom.calTitle) dom.calTitle.textContent = info.title;
     if (dom.calInstruction) dom.calInstruction.textContent = info.instruction;
     if (dom.calProgressFill) dom.calProgressFill.style.width = '0%';
-    if (dom.calStatusHint) dom.calStatusHint.textContent = 'Tippe unten auf Start und singe los.';
+    if (dom.calStatusHint) dom.calStatusHint.textContent = state.calCollecting ? 'Sing jetzt.' : 'Am besten an einem ruhigen Ort.';
     if (dom.btnCalAction) {
       const isGlide = state.calStep === 2;
       dom.btnCalAction.textContent = !state.calCollecting
         ? 'Messung starten'
         : isGlide
           ? 'Fertig'
-          : 'Misst… weiter singen';
+          : 'Weiter singen…';
       dom.btnCalAction.disabled = state.calCollecting && !isGlide;
     }
-    dom.calDots.forEach((dot) => {
-      const stepNum = Number(dot.dataset.calDot);
-      dot.classList.toggle('active', stepNum === state.calStep);
-      dot.classList.toggle('done', stepNum < state.calStep);
-    });
   }
 
   async function startCalibrationStepMeasurement() {
@@ -2771,10 +2725,10 @@ function initApp() {
 
   function handleCalibrationFrame(frame) {
     if (dom.calLiveNote) {
-      dom.calLiveNote.textContent = frame.voiced ? midiToNoteName(frame.midi) : '--';
+      dom.calLiveNote.textContent = frame.voiced ? midiToNoteName(frame.midi) : '–';
     }
     if (dom.calLiveHz) {
-      dom.calLiveHz.textContent = frame.voiced && frame.f0 ? `${Math.round(frame.f0)} Hz` : '-- Hz';
+      dom.calLiveHz.textContent = frame.voiced && frame.f0 ? `${Math.round(frame.f0)} Hz` : '';
     }
 
     if (!state.calCollecting) return;
@@ -2784,7 +2738,7 @@ function initApp() {
     if (frame.voiced && dom.calStatusHint) {
       dom.calStatusHint.textContent = state.calStep === 2
         ? 'Gleite weiter hoch und tippe am Übergang auf „Fertig“.'
-        : 'Super, Ton wird erfasst…';
+        : 'Gut so, weiter halten.';
     }
 
     if (isDone) finishCalibrationStep();
@@ -2836,27 +2790,58 @@ function initApp() {
         state.octaveShift = computeAutoOctaveShift(state.activeSong.notes, state.profile);
       }
       closeCalibrationModal(false);
-      renderProfileView();
+      renderSettingsView();
       setDrillMode(state.drillMode);
       updateLiveTelemetryUI(null);
-      showToast(`Stimmprofil gespeichert (${midiToNoteName(low)} – ${midiToNoteName(high)}).`);
+      showToast(`Gespeichert: ${midiToNoteName(low)} – ${midiToNoteName(high)}`);
     }
   }
 
   // ─── Take-Auswertung & Gemini KI-Coach Modal ──────────────────────────────
 
-  function openTakeModal(summary, modeLabel) {
+  /** Messwerte und KI-Rückmeldung sehen nach der Aufnahme und im Verlauf gleich aus. */
+  function metricsHtml({ stabilityPct, rangeText, saggingPhrases }) {
+    const cells = [
+      ['Stabilität', formatStability(stabilityPct)],
+      ['Tonumfang', !rangeText || rangeText === '--' ? '–' : rangeText],
+      ['Abgesackte Enden', String(saggingPhrases ?? 0)]
+    ];
+    const tip = saggingPhrases > 0
+      ? 'Halte die Spannung bis nach der letzten Silbe, dann sackt der Ton nicht ab.'
+      : Number.isFinite(stabilityPct) ? '' : 'Für die Stabilität waren es zu wenig gehaltene Töne.';
+    return `
+      <dl class="metrics">
+        ${cells.map(([name, value]) => `<div><dt>${name}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}
+      </dl>
+      ${tip ? `<p class="note">${tip}</p>` : ''}
+    `;
+  }
+
+  function feedbackHtml(fb) {
+    const list = (items) => (items || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('') || '<li>Keine Angaben</li>';
+    return `
+      <div class="score-row">
+        <strong class="big-value">${formatAiScore(fb.score)}</strong>
+        <span class="view-subtitle">von 100 Punkten</span>
+      </div>
+      <p class="sheet-text">${escapeHtml(fb.summary || '')}</p>
+      <h3>Das war gut</h3>
+      <ul>${list(fb.strengths)}</ul>
+      <h3>Daran arbeiten</h3>
+      <ul>${list(fb.improvements)}</ul>
+      <h3>Übung für dich</h3>
+      <p>${escapeHtml(fb.nextExercise || 'Keine Angaben')}</p>
+    `;
+  }
+
+  function openTakeModal(summary) {
     if (!dom.takeModal) return;
 
-    if (dom.takeModeBadge) dom.takeModeBadge.textContent = modeLabel;
     if (dom.takeSongSubtitle) {
-      dom.takeSongSubtitle.textContent = state.activeSong
-        ? `${state.activeSong.title} – ${state.activeSong.artist} · ${formatClock(summary.durationSec)}`
-        : `Freier Gesang · ${formatClock(summary.durationSec)}`;
+      const name = { hold: 'Halteton', slide: 'Slide' }[state.drillMode] || state.activeSong?.title || 'Freies Singen';
+      dom.takeSongSubtitle.textContent = `${name} · ${formatClock(summary.durationSec)}`;
     }
-    if (dom.takeStabilityVal) dom.takeStabilityVal.textContent = formatStability(summary.stabilityPct);
-    if (dom.takeRangeVal) dom.takeRangeVal.textContent = summary.rangeText;
-    if (dom.takeSagVal) dom.takeSagVal.textContent = String(summary.saggingPhrases);
+    if (dom.takeMetrics) dom.takeMetrics.innerHTML = metricsHtml(summary);
 
     if (state.recordedBlob) {
       state.recordedUrl = URL.createObjectURL(state.recordedBlob);
@@ -2877,7 +2862,7 @@ function initApp() {
     if (dom.takeAiResult) dom.takeAiResult.hidden = true;
     if (dom.btnAskAi) {
       dom.btnAskAi.disabled = !state.recordedBlob;
-      dom.btnAskAi.textContent = 'KI-Gesangslehrer fragen';
+      dom.btnAskAi.textContent = 'KI-Lehrer fragen';
     }
 
     dom.takeModal.hidden = false;
@@ -2894,7 +2879,7 @@ function initApp() {
     const settings = getGeminiSettings();
     if (!settings.apiKey) {
       if (dom.takeAiErrorText) {
-        dom.takeAiErrorText.textContent = 'Bitte hinterlege zuerst deinen eigenen Google AI Studio API-Key unter „Profil & KI“.';
+        dom.takeAiErrorText.textContent = 'Trage zuerst deinen Gemini-Schlüssel in den Einstellungen ein.';
       }
       if (dom.takeAiError) dom.takeAiError.hidden = false;
       return;
@@ -2908,7 +2893,7 @@ function initApp() {
     if (dom.takeAiError) dom.takeAiError.hidden = true;
     if (dom.btnAskAi) {
       dom.btnAskAi.disabled = true;
-      dom.btnAskAi.textContent = 'KI hört deine Aufnahme an…';
+      dom.btnAskAi.textContent = 'KI-Lehrer hört zu…';
     }
 
     // Die Antwort gehört zu diesem Take, auch wenn er inzwischen gelöscht oder ein neuer aufgenommen wurde
@@ -2936,58 +2921,39 @@ function initApp() {
       console.error(err);
       if (state.currentTakeSummary !== take) return;
       if (dom.takeAiErrorText) {
-        dom.takeAiErrorText.textContent = err.message || 'KI-Analyse fehlgeschlagen.';
+        dom.takeAiErrorText.textContent = err.message || 'Der KI-Lehrer ist gerade nicht erreichbar.';
       }
       if (dom.takeAiError) dom.takeAiError.hidden = false;
     } finally {
       if (dom.btnAskAi && state.currentTakeSummary === take) {
         dom.btnAskAi.disabled = false;
-        dom.btnAskAi.textContent = 'Erneut analysieren';
+        dom.btnAskAi.textContent = 'Noch einmal fragen';
       }
     }
   }
 
   function renderAiResultCard(feedback) {
     if (!dom.takeAiResult) return;
-    if (dom.aiSummaryText) dom.aiSummaryText.textContent = feedback.summary || '';
-    if (dom.aiScoreBadge) dom.aiScoreBadge.textContent = formatAiScore(feedback.score, ' / 100 Pkt');
-
-    if (dom.aiStrengthsList) {
-      dom.aiStrengthsList.innerHTML = (feedback.strengths || [])
-        .map((s) => `<li>${escapeHtml(s)}</li>`)
-        .join('') || '<li>Keine Angaben</li>';
-    }
-    if (dom.aiImprovementsList) {
-      dom.aiImprovementsList.innerHTML = (feedback.improvements || [])
-        .map((s) => `<li>${escapeHtml(s)}</li>`)
-        .join('') || '<li>Keine Angaben</li>';
-    }
-    if (dom.aiExerciseText) {
-      dom.aiExerciseText.textContent = feedback.nextExercise || 'Keine Angaben';
-    }
+    dom.takeAiResult.innerHTML = feedbackHtml(feedback);
     dom.takeAiResult.hidden = false;
+    dom.takeAiResult.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   }
 
-  // ─── Profil & KI-Einstellungen + Verlauf ──────────────────────────────────
+  // ─── Einstellungen + Verlauf ──────────────────────────────────
 
-  function renderProfileView() {
+  function renderSettingsView() {
     const p = state.profile;
     if (dom.profileCalBadge) {
-      dom.profileCalBadge.textContent = p.calibrated ? 'Kalibriert' : 'Bariton-Standard (A2–G4)';
-      dom.profileCalBadge.classList.toggle('badge-good', Boolean(p.calibrated));
+      dom.profileCalBadge.textContent = p.calibrated ? 'Gemessen' : 'Offen';
     }
     if (dom.profileStatusText) {
       dom.profileStatusText.textContent = p.calibrated
-        ? 'Dein Stimmumfang und deine persönliche Übergangszone sind aktiv.'
-        : 'Noch nicht kalibriert – Bariton-Standardfenster (A2–G4) aktiv.';
+        ? 'Die Anzeige ist auf deine Stimme eingestellt.'
+        : 'Noch nicht gemessen, es gilt ein üblicher Bereich.';
     }
     if (dom.profileLowNote) dom.profileLowNote.textContent = midiToNoteName(p.lowMidi);
     if (dom.profilePassaggioNote) dom.profilePassaggioNote.textContent = midiToNoteName(p.passaggioMidi);
     if (dom.profileHighNote) dom.profileHighNote.textContent = midiToNoteName(p.highMidi);
-    if (dom.profileRangeLabel) {
-      dom.profileRangeLabel.textContent = `${midiToNoteName(p.lowMidi)} – ${midiToNoteName(p.highMidi)}`;
-    }
-
     // Visuellen Balken zwischen C2 (36) und C6 (84) einordnen
     const spanMin = 36;
     const spanMax = 84;
@@ -3010,7 +2976,10 @@ function initApp() {
       dom.geminiCustomModelWrap.hidden = gemini.model !== 'custom';
     }
 
+    if (dom.geminiStatus) dom.geminiStatus.textContent = gemini.apiKey ? 'Bereit' : 'Offen';
+
     renderSpotifyProfileUI();
+    renderBackupStatus();
     initMicDeviceUI();
   }
 
@@ -3018,7 +2987,6 @@ function initApp() {
     const connected = isSpotifyConnected();
     if (dom.spotifyStatusBadge) {
       dom.spotifyStatusBadge.textContent = connected ? 'Verbunden' : 'Getrennt';
-      dom.spotifyStatusBadge.classList.toggle('good-text', connected);
     }
     if (dom.spotifyClientIdInput) {
       dom.spotifyClientIdInput.value = getSpotifyClientId();
@@ -3027,8 +2995,10 @@ function initApp() {
       dom.spotifyRedirectUri.value = getSpotifyRedirectUri();
     }
     if (dom.btnSpotifyConnect) {
-      dom.btnSpotifyConnect.textContent = connected ? 'Neu verbinden' : 'Mit Spotify verbinden';
+      dom.btnSpotifyConnect.textContent = connected ? 'Neu verbinden' : 'Verbinden';
     }
+    if (dom.spotifySetup) dom.spotifySetup.hidden = connected;
+    if (dom.spotifyTiming) dom.spotifyTiming.hidden = !connected;
     if (dom.btnSpotifyDisconnect) {
       dom.btnSpotifyDisconnect.hidden = !connected;
     }
@@ -3046,24 +3016,32 @@ function initApp() {
     renderHistory();
   }
 
+  /** Ältere Einträge heißen in der Datenbank noch „Freier Gesang“. */
+  function sessionTitle(s) {
+    return !s.songTitle || s.songTitle === 'Freier Gesang' ? 'Freies Singen' : s.songTitle;
+  }
+
   function renderHistory() {
     const total = state.sessions.length;
     const shown = state.sessions.slice(0, state.historyLimit);
     const selected = state.selectedSessionIds;
 
-    if (dom.historyCount) {
-      dom.historyCount.textContent = total > shown.length ? `${shown.length} von ${total}` : `${total}`;
-    }
     if (dom.btnHistorySelect) dom.btnHistorySelect.hidden = Boolean(selected) || total === 0;
+    if (dom.btnHistoryCancel) dom.btnHistoryCancel.hidden = !selected;
     if (dom.btnHistoryMore) {
       dom.btnHistoryMore.hidden = total <= shown.length;
-      dom.btnHistoryMore.textContent = `Mehr anzeigen (noch ${total - shown.length})`;
+      dom.btnHistoryMore.textContent = `Mehr anzeigen (${total - shown.length})`;
     }
     renderHistorySelection();
     if (!dom.historyList) return;
 
     if (!total) {
-      dom.historyList.innerHTML = '<p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>';
+      dom.historyList.innerHTML = `
+        <div class="empty-state">
+          <strong>Noch keine Aufnahmen</strong>
+          <p>Was du auf „Singen“ aufnimmst, erscheint hier.</p>
+        </div>
+      `;
       return;
     }
 
@@ -3075,16 +3053,18 @@ function initApp() {
           hour: '2-digit',
           minute: '2-digit'
         });
-        const scoreStr = s.aiFeedback
-          ? formatAiScore(s.aiScore, ' Pkt')
-          : Number.isFinite(s.stabilityPct) ? `${s.stabilityPct} %` : '–';
+        const meta = [
+          dateStr,
+          Number.isFinite(s.stabilityPct) ? `${s.stabilityPct} % stabil` : '',
+          s.rangeText === '--' ? '' : s.rangeText
+        ].filter(Boolean).join(' · ');
         return `
-          <button type="button" class="history-item" data-session-id="${escapeHtml(s.id)}"${selected ? ` aria-pressed="${selected.has(s.id)}"` : ''}>
-            <div>
-              <span class="history-item-title">${escapeHtml(s.songTitle || 'Freies Singen')}</span>
-              <span class="history-item-meta">${dateStr} · Stabilität ${formatStability(s.stabilityPct)} · ${escapeHtml(s.rangeText || '–')}</span>
-            </div>
-            <span class="history-item-score">${scoreStr}</span>
+          <button type="button" class="song-card song-card-main history-item" data-session-id="${escapeHtml(s.id)}"${selected ? ` aria-pressed="${selected.has(s.id)}"` : ''}>
+            <span class="song-card-text">
+              <span class="song-title">${escapeHtml(sessionTitle(s))}</span>
+              <span class="song-meta">${escapeHtml(meta)}</span>
+            </span>
+            ${s.aiFeedback ? `<span class="badge">KI ${formatAiScore(s.aiScore)}</span>` : ''}
           </button>
         `;
       })
@@ -3093,14 +3073,16 @@ function initApp() {
 
   function renderHistorySelection() {
     const selected = state.selectedSessionIds;
-    if (dom.historySelectBar) dom.historySelectBar.hidden = !selected;
-    if (!selected) return;
-
     const total = state.sessions.length;
+    if (dom.historySelectBar) dom.historySelectBar.hidden = !selected;
+    if (!selected) {
+      if (dom.historyCount) dom.historyCount.textContent = total === 1 ? '1 Aufnahme' : total ? `${total} Aufnahmen` : 'Noch leer';
+      return;
+    }
+
     const notShown = state.sessions.slice(state.historyLimit).filter((s) => selected.has(s.id)).length;
-    if (dom.historySelectInfo) {
-      dom.historySelectInfo.textContent =
-        `${selected.size} von ${total} ausgewählt` + (notShown ? `, davon ${notShown} noch nicht angezeigt` : '');
+    if (dom.historyCount) {
+      dom.historyCount.textContent = `${selected.size} von ${total} ausgewählt` + (notShown ? ` (${notShown} weiter unten)` : '');
     }
     if (dom.btnHistoryDelete) {
       dom.btnHistoryDelete.textContent = `Löschen (${selected.size})`;
@@ -3150,51 +3132,13 @@ function initApp() {
     const s = state.sessions.find((item) => String(item.id) === String(sessionId));
     if (!s || !dom.historyDetailModal) return;
 
-    const dateStr = new Date(s.createdAt).toLocaleString('de-DE');
-    if (dom.histSubtitle) {
-      dom.histSubtitle.textContent = `${s.songTitle || 'Freies Singen'} · ${dateStr}`;
+    const dateStr = new Date(s.createdAt).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' });
+    if (dom.histTitle) dom.histTitle.textContent = sessionTitle(s);
+    if (dom.histSubtitle) dom.histSubtitle.textContent = `${dateStr} · ${formatClock(s.durationSec)}`;
+    if (dom.histBody) {
+      dom.histBody.innerHTML = metricsHtml(s) + (s.aiFeedback ? feedbackHtml(s.aiFeedback) : '');
     }
-
-    const fb = s.aiFeedback;
-    let html = `
-      <div class="metrics-grid">
-        <div class="metric-box"><span class="metric-label">Stabilität</span><strong class="metric-value">${formatStability(s.stabilityPct)}</strong></div>
-        <div class="metric-box"><span class="metric-label">Tonumfang</span><strong class="metric-value">${escapeHtml(s.rangeText || '–')}</strong></div>
-        <div class="metric-box"><span class="metric-label">Abgesackt</span><strong class="metric-value">${s.saggingPhrases ?? 0}</strong></div>
-      </div>
-    `;
-
-    if (fb) {
-      html += `
-        <div class="ai-result-card">
-          <div class="ai-score-row">
-            <div>
-              <span class="card-label">KI-Score (${escapeHtml(fb.modelId || 'Gemini')})</span>
-              <p class="ai-summary-text">${escapeHtml(fb.summary || '')}</p>
-            </div>
-            <strong class="ai-score-big">${formatAiScore(fb.score)}</strong>
-          </div>
-          <div class="ai-block">
-            <strong class="ai-block-title good-text">1. Was gut saß</strong>
-            <ul class="ai-list">${(fb.strengths || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('') || '<li>Keine Angaben</li>'}</ul>
-          </div>
-          <div class="ai-block">
-            <strong class="ai-block-title warn-text">2. Größte Baustellen</strong>
-            <ul class="ai-list">${(fb.improvements || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('') || '<li>Keine Angaben</li>'}</ul>
-          </div>
-          <div class="ai-block exercise-box">
-            <strong class="ai-block-title cyan-text">3. Konkrete Übung</strong>
-            <p class="ai-exercise-text">${escapeHtml(fb.nextExercise || 'Keine Angaben')}</p>
-          </div>
-        </div>
-      `;
-    } else {
-      html += '<p class="empty-hint">Für diesen Take wurde keine KI-Bewertung angefordert.</p>';
-    }
-
-    html += `<button type="button" class="btn-secondary compact-btn full-width btn-danger-outline" data-action="delete-session" data-session-id="${escapeHtml(s.id)}">Eintrag löschen</button>`;
-
-    if (dom.histBody) dom.histBody.innerHTML = html;
+    if (dom.btnHistDelete) dom.btnHistDelete.dataset.sessionId = s.id;
     dom.historyDetailModal.hidden = false;
   }
 
@@ -3205,7 +3149,8 @@ function initApp() {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
-    dom.settingsBtns.forEach((btn) => btn.addEventListener('click', () => switchTab('profile')));
+    dom.settingsBtns.forEach((btn) => btn.addEventListener('click', () => openSettings()));
+    dom.btnCloseSettings?.addEventListener('click', () => switchTab(state.tabBeforeSettings));
     dom.btnPickSong?.addEventListener('click', () => switchTab('songs'));
 
     dom.segBtns.forEach((btn) => {
@@ -3337,9 +3282,9 @@ function initApp() {
           dom.spotifyRedirectUri.select();
           document.execCommand('copy');
         }
-        showToast('Redirect-URI kopiert.');
+        showToast('Adresse kopiert');
       } catch {
-        showToast('Bitte URI direkt aus dem Feld kopieren.');
+        showToast('Bitte kopiere die Adresse direkt aus dem Feld.');
       }
     });
 
@@ -3368,10 +3313,12 @@ function initApp() {
       }
     });
 
-    // Profil & Gemini Settings
+    // Einstellungen
     dom.btnToggleKeyVis?.addEventListener('click', () => {
       if (!dom.geminiKeyInput) return;
-      dom.geminiKeyInput.type = dom.geminiKeyInput.type === 'password' ? 'text' : 'password';
+      const show = dom.geminiKeyInput.type === 'password';
+      dom.geminiKeyInput.type = show ? 'text' : 'password';
+      dom.btnToggleKeyVis.textContent = show ? 'Verbergen' : 'Zeigen';
     });
 
     dom.geminiModelSelect?.addEventListener('change', () => {
@@ -3383,10 +3330,11 @@ function initApp() {
     dom.btnSaveGemini?.addEventListener('click', () => {
       saveGeminiSettings({
         apiKey: dom.geminiKeyInput?.value || '',
-        model: dom.geminiModelSelect?.value || 'gemini-3.8-flash',
+        model: dom.geminiModelSelect?.value || MODEL_PRESETS[0].id,
         customModel: dom.geminiCustomModelInput?.value || ''
       });
-      showToast('KI-Einstellungen lokal unter vc_ gespeichert.');
+      if (dom.geminiStatus) dom.geminiStatus.textContent = getGeminiSettings().apiKey ? 'Bereit' : 'Offen';
+      showToast('Gespeichert');
     });
 
     // History
@@ -3425,17 +3373,14 @@ function initApp() {
       if (dom.historyDetailModal) dom.historyDetailModal.hidden = true;
     });
 
-    dom.histBody?.addEventListener('click', async (ev) => {
-      const delBtn = ev.target.closest('[data-action="delete-session"]');
-      if (!delBtn) return;
+    dom.btnHistDelete?.addEventListener('click', () => {
       if (dom.historyDetailModal) dom.historyDetailModal.hidden = true;
       // dataset liefert Text, die Datenbank kennt nur Zahlen als id
-      await deleteSessionsWithUndo([Number(delBtn.dataset.sessionId)]);
+      deleteSessionsWithUndo([Number(dom.btnHistDelete.dataset.sessionId)]);
     });
 
     // Take Modal
     dom.btnTakeClose?.addEventListener('click', closeTakeModal);
-    dom.btnTakeDismiss?.addEventListener('click', closeTakeModal);
     dom.btnTakeDelete?.addEventListener('click', () => {
       const id = state.currentTakeSessionId;
       if (!id) return;
@@ -3449,9 +3394,9 @@ function initApp() {
       startRecording();
     });
     dom.btnAskAi?.addEventListener('click', onAskAiCoach);
-    dom.btnAiGotoProfile?.addEventListener('click', () => {
+    dom.btnAiGotoSettings?.addEventListener('click', () => {
       closeTakeModal();
-      switchTab('profile');
+      openSettings(dom.aiRow);
       dom.geminiKeyInput?.focus();
     });
 
@@ -3467,7 +3412,8 @@ function initApp() {
         // Ignorieren
       }
       if (!state.isRecording) stopMicPipeline();
-      showToast('Mikrofon-Auswahl gespeichert.');
+      initMicDeviceUI();
+      showToast('Mikrofon gespeichert');
     });
 
     const handleAppBackgrounded = () => {
@@ -3531,7 +3477,7 @@ function initApp() {
           if (match) {
             if (!state.activeSong || state.activeSong.id !== match.id) {
               await selectSong(match.id, { fromSpotify: true });
-              showToast(`Spotify-Sync: „${match.title}“ geladen.`);
+              showToast(`„${match.title}“ läuft in Spotify`);
             }
           } else {
             updateSpotifyLivePill({ playing: true, track });
@@ -3550,7 +3496,7 @@ function initApp() {
       onRateLimit: (retrySec) => {
         state.spotifyRateLimitText = `wartet ${retrySec} s`;
         updateSpotifyLivePill({ playing: false });
-        showToast(`Spotify-Limit erreicht – Sync pausiert für ${retrySec} s.`);
+        showToast(`Spotify macht ${retrySec} s Pause`);
       },
       onAuthError: (msg) => {
         state.spotifyRateLimitText = '';
@@ -3576,10 +3522,15 @@ function initApp() {
     } catch {
       // Ohne Netz und Cache bleibt die Version unbekannt
     }
-    if (dom.appVersion) dom.appVersion.textContent = `Version ${state.appVersion ?? 'unbekannt'}`;
+    renderAppVersion();
+  }
+
+  function renderAppVersion() {
+    if (dom.appVersion) dom.appVersion.textContent = state.updateAvailable ? 'Update' : `v${state.appVersion ?? '?'}`;
   }
 
   function renderUpdateBar() {
+    renderAppVersion();
     if (!dom.updateBar) return;
     const show = state.updateAvailable && !state.isRecording && !state.micBusy && !state.calActive;
     if (dom.updateBar.hidden === !show) return;
@@ -3665,7 +3616,7 @@ function initApp() {
     }
 
     bindEvents();
-    renderProfileView();
+    renderSettingsView();
     renderSavedSongs();
     renderHistory();
     setDrillMode('sing');
@@ -3678,7 +3629,7 @@ function initApp() {
         showToast('Mit Spotify verbunden!');
       } else {
         showToast(spotifyCallback.error || 'Spotify-Anmeldung fehlgeschlagen.');
-        switchTab('profile');
+        openSettings(dom.spotifyRow);
       }
     } else if (!state.profile.calibrated && !localStorage.getItem(LS_ONBOARDING_SKIPPED)) {
       openCalibrationModal();
@@ -3687,7 +3638,7 @@ function initApp() {
       await openCalibrationModal();
       if (dom.calStatusHint) {
         dom.calStatusHint.textContent =
-          'Deine Übergangszone wurde bisher ungenau gemessen. Bitte miss einmal neu – dein altes Profil bleibt bis dahin erhalten.';
+          'Die alte Messung war ungenau. Bitte miss einmal neu, bis dahin gilt dein altes Profil.';
       }
     }
 

@@ -2,7 +2,7 @@
   "id": "./",
   "name": "StimmCoach – Persönlicher Gesangstrainer",
   "short_name": "StimmCoach",
-  "description": "Offline-fähiger Mobile-Gesangstrainer mit Live-Tonhöhen- & Stabilitäts-Tracking, LRCLIB-Songtexten und echtem KI-Audio-Coaching.",
+  "description": "Gesangstrainer mit Live-Tonhöhe, mitlaufenden Songtexten und Tipps vom KI-Lehrer.",
   "lang": "de",
   "start_url": "./",
   "scope": "./",

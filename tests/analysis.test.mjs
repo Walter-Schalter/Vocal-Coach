@@ -109,7 +109,7 @@ test('Stabilität: gesprochen, zu kurz oder still = null statt Zufallswert', () 
 });
 
 test('Stabilität: null erscheint als „–“ mit Hinweis und fehlt im KI-Prompt', () => {
-  assert.equal(app.formatStability(null), '– (Zu wenig gehaltene Töne)');
+  assert.equal(app.formatStability(null), '–');
   assert.equal(app.formatStability(0), '0 %');
   const prompt = (stabilityPct) => ai.buildCoachPrompts({ stats: { durationSec: 9, stabilityPct } }).userPrompt;
   assert.doesNotMatch(prompt(null), /Stabilität|null/);

@@ -3,13 +3,13 @@
 ## 1. Git-Workflow & PWA-Update-Pflicht (bei JEDER Änderung)
 - **Auto-Commit & Push:** Führe nach jeder abgeschlossenen Code-Änderung automatisch `git add .`, `git commit -m "<prägnante Beschreibung>"` und `git push origin main` aus, damit GitHub Pages sofort aktualisiert wird.
 - **Service-Worker-Version hochzählen:** Erhöhe vor JEDEM Commit zwingend die Versionsnummer in `sw.js` (z. B. `vocal-coach-cache-v4` → `vocal-coach-cache-v5`).
-- **Nur eine Versionsnummer:** Sie steht ausschließlich in `CACHE_NAME` in `sw.js`; die App liest sie von dort für die Anzeige in „Profil & KI“ und die Update-Prüfung.
+- **Nur eine Versionsnummer:** Sie steht ausschließlich in `CACHE_NAME` in `sw.js`; die App liest sie von dort für die Anzeige in „Einstellungen“ und die Update-Prüfung.
 - **Sofortige Aktivierung:** `sw.js` muss im `install`-Event `self.skipWaiting()` und im `activate`-Event `self.clients.claim()` ausführen, damit die auf dem Smartphone installierte PWA Updates beim nächsten Öffnen sofort lädt.
 
 ## 2. Strikte Speicher- & Cache-Isolation (Geteilte GitHub-Pages-Origin)
 Unter `walter-schalter.github.io` läuft bereits eine weitere produktive PWA (`IRONLOG`). Um Datenverlust oder Cache-Kollisionen auf derselben Origin komplett auszuschließen, gilt ausnahmslos:
 - **IndexedDB:** Verwende ausschließlich den Datenbanknamen `vocal-coach-db`.
-- **localStorage:** Verwende ausschließlich Keys mit dem Präfix `vc_` (z. B. `vc_gemini_api_key`, `vc_gemini_model`, `vc_spotify_client_id`, `vc_spotify_tokens`, `vc_spotify_offset_ms`, `vc_last_song_id`, `vc_mic_device_id`).
+- **localStorage:** Verwende ausschließlich Keys mit dem Präfix `vc_` (z. B. `vc_gemini_api_key`, `vc_gemini_model`, `vc_spotify_client_id`, `vc_spotify_tokens`, `vc_spotify_offset_ms`, `vc_last_song_id`, `vc_mic_device_id`, `vc_last_backup_at`).
 - **Service Worker Scope:** Registriere `sw.js` zwingend mit `{ scope: './' }`.
 - **Service Worker Cache-Cleanup:** Alle Caches müssen mit `vocal-coach-cache-` beginnen. Im `activate`-Event dürfen ausschließlich Caches gelöscht werden, für die `key.startsWith('vocal-coach-cache-') && key !== CACHE_NAME` gilt. Lösche niemals pauschal alle Caches!
 
@@ -25,5 +25,9 @@ Unter `walter-schalter.github.io` läuft bereits eine weitere produktive PWA (`I
 
 ## 5. UX, Design & Architektur
 - **Sprache:** 100 % Deutsch in leicht verständlicher Alltagssprache. Feedbacks und Coaching-Übungen geben konkrete körperliche Tipps (z. B. Atemstütze, Stimmlippenschluss, Lockerheit), ohne Fachchinesisch.
-- **OLED Dark Mode & Daumen-Zone:** Hintergrund durchgehend `#000000`, Karten `#0E0E0E`, Rahmen `#1F1F1F`. Alle primären Bedienelemente (Aufnahme Start/Stopp, Oktav-Shift, 1-Tap-Sync-Steuerung, Import/Suche, Navigation) liegen ergonomisch im unteren Bildschirm-Drittel für Einhandbedienung im Hochformat. Kein unnötiger UI-Ballast.
+- **OLED Dark Mode & Daumen-Zone:** Hintergrund durchgehend `#000000`, Karten `#0B0D10` ohne Rahmen, Felder `#13161B`, Linien mit 5–10 % Weiß. Die wichtigsten Bedienelemente (Aufnahme Start/Stopp, Songsuche, Songtext-Steuerung, Navigation) liegen im unteren Bildschirm-Drittel für Einhandbedienung im Hochformat; Seltenes (Playlist-Import, „Anpassen“, Zahnrad) darf oben stehen. Kein unnötiger UI-Ballast.
+- **Design-Werte nur als CSS-Variablen:** Farben, Radien, Abstände und Schriftgrößen stehen ausschließlich in `:root` in `styles.css`. `app.js` liest die Farben der Kurve von dort (nur als `#rrggbb`).
+- **Eine Akzentfarbe:** Violett `#A99BFF`, sparsam eingesetzt. Grün, Gelb und Rot bedeuten nur Treffer, knapp und daneben, niemals Knöpfe, Löschen oder Stopp. Stimmlagen sind Abstufungen des Akzents.
+- **Ruhige Seiten:** Kein Kasten im Kasten, ein Hauptknopf je Seite, Tippflächen mindestens 44 px, höchstens ein Schildchen je Karte, höchstens ein einfacher Satz je Einstellung, keine Technik-Begriffe. Löschen geht immer mit „Rückgängig“.
+- **Seiten:** Tabs „Singen“, „Songs“, „Verlauf“; das Zahnrad oben rechts öffnet „Einstellungen“ mit zugeklappten Zeilen. Während der Aufnahme sind Tab-Leiste und Umschalter ausgeblendet (`.is-recording` an `#app-shell`); `updateSingLayout()` entscheidet als einzige Stelle, was auf „Singen“ sichtbar ist.
 - **Modulare Struktur:** Halte die schlanke Trennung in spezialisierte Module (`index.html`, `styles.css`, `db.js`, `dsp-worklet.js`, `spotify-sync.js`, `ai-coach.js`, `app.js`, `manifest.json`, `sw.js`, `GEMINI.md`) bei.

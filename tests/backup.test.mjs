@@ -96,3 +96,17 @@ test('Backup: fehlende Stabilität (null) wird nirgends zu 0', async () => {
   assert.equal(session.stabilityPct, null);
   assert.equal(session.aiScore, 80);
 });
+
+test('Song löschen: Rückgängig stellt Song samt Ton identisch her', async () => {
+  await fill();
+  const before = stores.songs.get('lrclib:1');
+  stores.audioBlobs.set('lrclib:1', { id: 'lrclib:1', blob: 'ton' });
+
+  const deleted = await db.deleteSong('lrclib:1');
+  assert.equal(stores.songs.has('lrclib:1'), false);
+  assert.equal(stores.audioBlobs.has('lrclib:1'), false);
+
+  await db.restoreSong(deleted);
+  assert.deepEqual(stores.songs.get('lrclib:1'), before);
+  assert.deepEqual(stores.audioBlobs.get('lrclib:1'), { id: 'lrclib:1', blob: 'ton' });
+});

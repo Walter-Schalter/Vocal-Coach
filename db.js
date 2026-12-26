@@ -177,21 +177,21 @@ export function parsePlaylistJson(input) {
   if (typeof input === 'string') {
     const clean = input.trim();
     if (!clean) {
-      throw new Error('Die ausgewählte JSON-Datei ist leer.');
+      throw new Error('Diese Datei ist leer.');
     }
     try {
       parsed = JSON.parse(clean);
     } catch {
-      throw new Error('Ungültiges JSON-Format in der Playlist-Datei.');
+      throw new Error('Diese Datei ist keine lesbare Playlist.');
     }
   }
 
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.songs)) {
-    throw new Error('Ungültige playlist.json: Erwartet wird { version: 1, songs: [...] }.');
+    throw new Error('Diese Datei ist keine Playlist für StimmCoach.');
   }
 
   if (parsed.version !== undefined && Number(parsed.version) !== 1) {
-    throw new Error(`Nicht unterstützte Playlist-Version (${parsed.version}). Erwartet wird Version 1.`);
+    throw new Error('Diese Playlist stammt aus einer anderen Version und kann nicht gelesen werden.');
   }
 
   const songs = [];
@@ -309,7 +309,7 @@ export function parseBackupJson(text) {
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error('Diese Datei ist kein gültiges Backup (kein lesbares JSON).');
+    throw new Error('Diese Datei ist kein lesbares Backup.');
   }
   if (!isRecord(data) || data.app !== BACKUP_APP) {
     throw new Error('Diese Datei ist kein StimmCoach-Backup.');
