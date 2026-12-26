@@ -162,38 +162,21 @@ export function parseCoachResponse(rawText) {
       : [];
     const nextExercise = String(data.nextExercise || '').trim();
     const parsedScore = Number.parseInt(data.score, 10);
-    const score = Number.isFinite(parsedScore) ? Math.max(0, Math.min(100, parsedScore)) : 70;
+    const score = Number.isFinite(parsedScore) ? Math.max(0, Math.min(100, parsedScore)) : null;
     const summary = String(data.summary || '').trim();
 
-    if (strengths.length || improvements.length || nextExercise) {
-      return {
-        score,
-        summary,
-        strengths: strengths.length ? strengths : ['Solider Ansatz in deiner bequemen Stimmlage.'],
-        improvements: improvements.length
-          ? improvements
-          : ['Phrasen bis zum letzten Vokal ruhig auf dem Atem tragen.'],
-        nextExercise:
-          nextExercise ||
-          'Atme vor jeder Zeile geräuschlos tief in die Flanken und halte den letzten Ton gefühlt eine halbe Sekunde länger.'
-      };
-    }
+    return { score, summary, strengths, improvements, nextExercise };
   } catch {
-    // JSON-Parse fehlgeschlagen -> strukturierten Text-Fallback nutzen
+    // JSON-Parse fehlgeschlagen -> Antwort als Fließtext zeigen
   }
 
-  const scoreMatch = /(\d{1,3})\s*(?:\/\s*100|Punkte|%)/i.exec(text);
-  const fallbackScore = scoreMatch
-    ? Math.max(0, Math.min(100, Number.parseInt(scoreMatch[1], 10)))
-    : 70;
-
+  const scoreMatch = /(\d{1,3})\s*(?:\/\s*100|Punkte)/i.exec(text);
   return {
-    score: fallbackScore,
-    summary: text.slice(0, 220),
-    strengths: ['Auswertung als Fließtext erhalten – siehe Zusammenfassung.'],
-    improvements: [text],
-    nextExercise:
-      'Singe die schwierigste Zeile einmal ganz leise auf „Wu“ mit lockerem Unterkiefer durch.'
+    score: scoreMatch ? Math.max(0, Math.min(100, Number.parseInt(scoreMatch[1], 10))) : null,
+    summary: text,
+    strengths: [],
+    improvements: [],
+    nextExercise: ''
   };
 }
 

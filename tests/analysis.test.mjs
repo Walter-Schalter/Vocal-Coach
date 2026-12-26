@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as app from '../app.js';
 import * as db from '../db.js';
+import * as ai from '../ai-coach.js';
 
 // ─── Synthetische Tonhöhen-Frames (50 fps, midi mit der früheren EMA geglättet wie in der App) ───
 
@@ -214,4 +215,31 @@ test('C16: Songs ohne spotifyId werden über Titel + Artist erkannt', () => {
   assert.equal(res.records[3].id, res.records[4].id);
   assert.equal(res.importedCount, 2);
   assert.equal(res.updatedCount, 3);
+});
+
+// ─── D17: KI-Antwort ─────────────────────────────────────────────────────────
+
+test('D17: fehlende Angaben werden nicht erfunden', () => {
+  const empty = { score: null, strengths: [], improvements: [], nextExercise: '' };
+  assert.deepEqual(ai.parseCoachResponse('{"summary":"Gut."}'), { ...empty, summary: 'Gut.' });
+  assert.deepEqual(ai.parseCoachResponse('{"strengths":["Ruhig"]}'), {
+    ...empty, summary: '', strengths: ['Ruhig']
+  });
+  assert.deepEqual(ai.parseCoachResponse('Nur Fließtext, Stabilität 90 %.'), {
+    ...empty, summary: 'Nur Fließtext, Stabilität 90 %.'
+  });
+});
+
+test('D17: vorhandene Angaben bleiben erhalten', () => {
+  const full = { score: 0, summary: 's', strengths: ['a'], improvements: ['b'], nextExercise: 'c' };
+  assert.deepEqual(ai.parseCoachResponse('```json\n' + JSON.stringify(full) + '\n```'), full);
+  assert.equal(ai.parseCoachResponse('{"score":"85","summary":"s"}').score, 85);
+  assert.equal(ai.parseCoachResponse('Insgesamt 72/100.').score, 72);
+});
+
+test('D17: fehlender Score erscheint als „–“', () => {
+  assert.equal(app.formatAiScore(null, ' Pkt'), '–');
+  assert.equal(app.formatAiScore(undefined), '–');
+  assert.equal(app.formatAiScore(0, ' Pkt'), '0 Pkt');
+  assert.equal(app.formatAiScore(85), '85');
 });

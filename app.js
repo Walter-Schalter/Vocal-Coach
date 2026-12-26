@@ -101,6 +101,10 @@ export function formatClock(seconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+export function formatAiScore(score, unit = '') {
+  return Number.isFinite(score) ? `${score}${unit}` : '–';
+}
+
 export function classifyVocalZone(midi, profile) {
   if (!Number.isFinite(midi) || !profile || !Number.isFinite(profile.passaggioMidi)) {
     return { zone: 'none', label: 'Bereich offen' };
@@ -2903,7 +2907,7 @@ function initApp() {
   function renderAiResultCard(feedback) {
     if (!dom.takeAiResult) return;
     if (dom.aiSummaryText) dom.aiSummaryText.textContent = feedback.summary || '';
-    if (dom.aiScoreBadge) dom.aiScoreBadge.textContent = `${feedback.score} / 100 Pkt`;
+    if (dom.aiScoreBadge) dom.aiScoreBadge.textContent = formatAiScore(feedback.score, ' / 100 Pkt');
 
     if (dom.aiStrengthsList) {
       dom.aiStrengthsList.innerHTML = (feedback.strengths || [])
@@ -2916,7 +2920,7 @@ function initApp() {
         .join('') || '<li>Keine Angaben</li>';
     }
     if (dom.aiExerciseText) {
-      dom.aiExerciseText.textContent = feedback.nextExercise || '';
+      dom.aiExerciseText.textContent = feedback.nextExercise || 'Keine Angaben';
     }
     dom.takeAiResult.hidden = false;
   }
@@ -3013,8 +3017,8 @@ function initApp() {
           hour: '2-digit',
           minute: '2-digit'
         });
-        const scoreStr = Number.isFinite(s.aiScore)
-          ? `${s.aiScore} Pkt`
+        const scoreStr = s.aiFeedback
+          ? formatAiScore(s.aiScore, ' Pkt')
           : `${s.stabilityPct ?? 0} %`;
         return `
           <button type="button" class="history-item" data-session-id="${escapeHtml(s.id)}">
@@ -3055,19 +3059,19 @@ function initApp() {
               <span class="card-label">KI-Score (${escapeHtml(fb.modelId || 'Gemini')})</span>
               <p class="ai-summary-text">${escapeHtml(fb.summary || '')}</p>
             </div>
-            <strong class="ai-score-big">${fb.score}</strong>
+            <strong class="ai-score-big">${formatAiScore(fb.score)}</strong>
           </div>
           <div class="ai-block">
             <strong class="ai-block-title good-text">1. Was gut saß</strong>
-            <ul class="ai-list">${(fb.strengths || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>
+            <ul class="ai-list">${(fb.strengths || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('') || '<li>Keine Angaben</li>'}</ul>
           </div>
           <div class="ai-block">
             <strong class="ai-block-title warn-text">2. Größte Baustellen</strong>
-            <ul class="ai-list">${(fb.improvements || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>
+            <ul class="ai-list">${(fb.improvements || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('') || '<li>Keine Angaben</li>'}</ul>
           </div>
           <div class="ai-block exercise-box">
             <strong class="ai-block-title cyan-text">3. Konkrete Übung</strong>
-            <p class="ai-exercise-text">${escapeHtml(fb.nextExercise || '')}</p>
+            <p class="ai-exercise-text">${escapeHtml(fb.nextExercise || 'Keine Angaben')}</p>
           </div>
         </div>
       `;
