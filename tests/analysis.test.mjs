@@ -1,0 +1,176 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as app from '../app.js';
+
+// ─── Synthetische Tonhöhen-Frames (50 fps, midi mit der früheren EMA geglättet wie in der App) ───
+
+const FRAME_MS = 20;
+
+function frames(durationSec, midiAt, startMs = 0) {
+  let ema = null;
+  return Array.from({ length: Math.round(durationSec * 50) }, (_, i) => {
+    const rawMidi = midiAt(i / 50, i);
+    ema = ema === null ? rawMidi : ema + 0.2 * (rawMidi - ema);
+    return { voiced: true, rawMidi, midi: ema, timestamp: startMs + i * FRAME_MS };
+  });
+}
+
+function silence(durationSec, startMs) {
+  return Array.from({ length: Math.round(durationSec * 50) }, (_, i) => ({
+    voiced: false, rawMidi: null, midi: null, timestamp: startMs + i * FRAME_MS
+  }));
+}
+
+function analyze(list) {
+  const analyzer = new app.TakeAnalyzer();
+  list.forEach((f) => analyzer.pushFrame(f));
+  return analyzer.getSummary(list.at(-1).timestamp);
+}
+
+function seededRandom(seed) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const vibrato = (base, cents, hz) => (t) => base + (cents / 100) * Math.sin(2 * Math.PI * hz * t);
+const SCALE = [60, 62, 64, 65, 67, 65, 64, 60];
+
+// ─── A1: Ton-Stabilität ──────────────────────────────────────────────────────
+
+test('A1: ruhiger Ton >= 95 %', () => {
+  assert.ok(analyze(frames(4, () => 60)).stabilityPct >= 95);
+  const rnd = seededRandom(1);
+  assert.ok(analyze(frames(4, () => 60 + (rnd() - 0.5) * 0.2)).stabilityPct >= 95);
+});
+
+test('A1: saubere Melodie >= 90 %, auch mit kurzen Schleifern', () => {
+  const step = (t) => SCALE[Math.min(7, Math.floor(t / 0.5))];
+  const glide = (t) => {
+    const i = Math.min(7, Math.floor(t / 0.5));
+    const k = Math.min(1, (t - i * 0.5) / 0.08);
+    return i === 0 ? SCALE[0] : SCALE[i - 1] + (SCALE[i] - SCALE[i - 1]) * k;
+  };
+  assert.ok(analyze(frames(4, step)).stabilityPct >= 90);
+  assert.ok(analyze(frames(4, glide)).stabilityPct >= 90);
+});
+
+test('A1: Vibrato ±30 ct bei 5,5 Hz >= 85 %', () => {
+  assert.ok(analyze(frames(4, vibrato(60, 30, 5.5))).stabilityPct >= 85);
+});
+
+test('A1: Wackeln um ±1 Halbton bei 3 Hz < 50 %', () => {
+  assert.ok(analyze(frames(4, vibrato(60, 100, 3))).stabilityPct < 50);
+});
+
+test('A1: Zufalls-Drift und gleichmäßiges Wegdriften < 50 %', () => {
+  for (const stepCents of [20, 30, 50]) {
+    const scores = Array.from({ length: 30 }, (_, i) => {
+      const rnd = seededRandom(i + 1);
+      let midi = 60;
+      return analyze(frames(6, () => (midi += (rnd() - 0.5) * 2 * (stepCents / 100)))).stabilityPct;
+    });
+    const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+    assert.ok(mean < 50, `Schritt ±${stepCents} ct: ${mean} %`);
+  }
+  for (const centsPerSec of [50, 100, 150, 300]) {
+    const pct = analyze(frames(6, (t) => 60 + (centsPerSec / 100) * t)).stabilityPct;
+    assert.ok(pct < 50, `${centsPerSec} ct/s: ${pct} %`);
+  }
+});
+
+// ─── A2: Abgesackte Phrasenenden ─────────────────────────────────────────────
+
+const phraseSags = (dur, midiAt) =>
+  analyze([...frames(dur, midiAt), ...silence(0.4, dur * 1000)]).saggingPhrases;
+
+test('A2: Phrase 60-62-60 sackt nicht ab', () => {
+  assert.equal(phraseSags(1.5, (t) => [60, 62, 60][Math.floor(t / 0.5)]), 0);
+  assert.equal(phraseSags(1, (t) => (t < 0.5 ? 61 : 60)), 0);
+});
+
+test('A2: letzter Ton rutscht 50 ct ab = 1, mit und ohne Stille danach', () => {
+  const slide = (t) => 60 - 0.5 * Math.max(0, Math.min(1, (t - 1) / 0.3));
+  assert.equal(phraseSags(1.3, slide), 1);
+  assert.equal(phraseSags(1.6, slide), 1);
+  assert.equal(phraseSags(2.5, slide), 1);
+  assert.equal(analyze(frames(1.3, slide)).saggingPhrases, 1);
+});
+
+test('A2: ruhiges Ende und Vibrato sind kein Absacken', () => {
+  assert.equal(phraseSags(1.5, () => 60), 0);
+  for (let dur = 1; dur < 1.3; dur += 0.02) {
+    assert.equal(phraseSags(dur, vibrato(60, 30, 5.5)), 0);
+  }
+});
+
+// ─── A3: Kalibrierung ────────────────────────────────────────────────────────
+
+test('A3: Glide endet erst durch „Fertig“ oder nach 10 s und nimmt den letzten Ton', () => {
+  const collector = new app.CalibrationCollector(2);
+  const glide = frames(4, (t) => 52 + 3 * t);
+  assert.ok(glide.every((f) => collector.pushFrame(f) === false));
+  silence(1, 4000).forEach((f) => collector.pushFrame(f));
+  assert.ok(Math.abs(collector.getResultMidi() - 64) <= 1);
+
+  const endless = new app.CalibrationCollector(2);
+  const doneAt = frames(12, () => 60).find((f) => endless.pushFrame(f)).timestamp;
+  assert.equal(doneAt, 10000);
+});
+
+test('A3: Schritt 1 und 3 sammeln ~2,5 s gesungenen Ton', () => {
+  for (const step of [1, 3]) {
+    const collector = new app.CalibrationCollector(step);
+    const doneAt = frames(5, () => 48).find((f) => collector.pushFrame(f)).timestamp;
+    assert.ok(doneAt >= 2400 && doneAt <= 2600, `${doneAt} ms`);
+    assert.equal(collector.getResultMidi(), 48);
+  }
+  assert.equal(new app.CalibrationCollector(2).getResultMidi(), null);
+});
+
+test('A3: nur alte kalibrierte Profile brauchen eine Neumessung', () => {
+  assert.equal(app.needsRecalibration({ calibrated: true, passaggioMidi: 57 }), true);
+  assert.equal(app.needsRecalibration({ calibrated: true, calVersion: 2 }), false);
+  assert.equal(app.needsRecalibration({ calibrated: false }), false);
+});
+
+// ─── A4: Halteton ────────────────────────────────────────────────────────────
+
+function runDrill(list) {
+  const drill = new app.HoldToneDrill();
+  list.forEach((f) => drill.pushFrame(f));
+  return drill.getState();
+}
+
+test('A4: Schleifer von 1 Halbton unten, dann ruhiger Ton = geschafft', () => {
+  for (const scoopSec of [0.1, 0.3, 0.6]) {
+    const st = runDrill(frames(6, (t) => 59 + Math.min(1, t / scoopSec)));
+    assert.equal(st.completions, 1);
+    assert.ok(Math.abs(st.targetMidi - 60) < 0.15);
+  }
+});
+
+test('A4: Vibrato ±30 ct besteht, Wackeln und Drift nicht', () => {
+  assert.equal(runDrill(frames(6, vibrato(60, 30, 5.5))).completions, 1);
+  assert.equal(runDrill(frames(10, vibrato(60, 100, 3))).completions, 0);
+  assert.equal(runDrill(frames(10, (t) => 60 + 0.2 * t)).completions, 0);
+});
+
+test('A4: neuer Ton wird neuer Zielton', () => {
+  const st = runDrill(frames(7, (t) => (t < 1 ? 60 : 64)));
+  assert.equal(st.completions, 1);
+  assert.ok(Math.abs(st.targetMidi - 64) < 0.05);
+});
+
+test('A4: mehrere Erfolge pro Aufnahme', () => {
+  const st = runDrill([
+    ...frames(6, () => 60),
+    ...silence(1, 6000),
+    ...frames(6, () => 57, 7000)
+  ]);
+  assert.equal(st.completions, 2);
+});

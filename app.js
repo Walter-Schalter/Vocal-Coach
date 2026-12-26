@@ -38,6 +38,7 @@ import {
 
 const LS_LAST_SONG = 'vc_last_song_id';
 const LS_ONBOARDING_SKIPPED = 'vc_onboarding_skipped';
+const LS_RECAL_ASKED = 'vc_recalibration_asked';
 const LS_MIC_DEVICE_ID = 'vc_mic_device_id';
 const MIC_AUTO_VALUE = 'auto';
 const BLUETOOTH_MIC_LABEL_RE = /bluetooth|headset|hands-?free|\bsco\b|earbuds|\bbuds\b|airpods/i;
@@ -445,12 +446,60 @@ function medianOf(arr) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+/** ~200-ms-Mittel der rohen Tonhöhe (gleicht Vibrato aus) und Erkennung, ob ein Ton seit ~300 ms ruhig steht. */
+class HeldToneTracker {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.raw = [];
+    this.averages = [];
+    this.startTs = null;
+    this.lastTs = null;
+  }
+
+  push(midi, ts) {
+    if (this.lastTs !== null && ts - this.lastTs > 140) this.reset();
+    if (this.startTs === null) this.startTs = ts;
+    this.lastTs = ts;
+
+    this.raw.push({ ts, midi });
+    while (this.raw[0].ts <= ts - 200) this.raw.shift();
+    const avg = this.raw.reduce((sum, p) => sum + p.midi, 0) / this.raw.length;
+
+    this.averages.push({ ts, avg });
+    while (this.averages[0].ts < ts - 100) this.averages.shift();
+    const values = this.averages.map((p) => p.avg);
+    // 200-ms-Mittel, die 100 ms lang um höchstens 10 ct wandern = 300 ms ruhiger Ton
+    const steady = ts - this.startTs >= 280 && Math.max(...values) - Math.min(...values) <= 0.10;
+    return { avg, steady };
+  }
+
+  /** Mittel der letzten ~120 ms, wenn die rohe Tonhöhe dort fast still steht (kurze Noten), sonst null. */
+  flatMidi() {
+    const midis = this.raw.slice(-6).map((p) => p.midi);
+    if (midis.length < 6 || Math.max(...midis) - Math.min(...midis) > 0.12) return null;
+    return midis.reduce((sum, m) => sum + m, 0) / 6;
+  }
+
+  /** Mittelung auf der neuen Note beginnen, damit die alte nicht nachwirkt. */
+  restartOnFlat() {
+    this.raw = this.raw.slice(-6);
+    this.averages = [];
+    this.startTs = this.raw[0].ts;
+  }
+}
+
 export class TakeAnalyzer {
   constructor(options = {}) {
-    this.sagWindowMs = options.sagWindowMs ?? 300;
     this.silenceThresholdMs = options.silenceThresholdMs ?? 80;
     this.sagCentsThreshold = options.sagCentsThreshold ?? 25;
-    this.stableDiffThreshold = options.stableDiffThreshold ?? 25;
+    this.sagCentsMax = options.sagCentsMax ?? 80;
+    this.stableDiffThreshold = options.stableDiffThreshold ?? 20;
+    this.noteChangeCents = options.noteChangeCents ?? 70;
+    this.maxTransitionMs = options.maxTransitionMs ?? 400;
+    this.resettleMs = options.resettleMs ?? 700;
     this.minHintHoldMs = options.minHintHoldMs ?? 2500;
     this.reset();
   }
@@ -459,16 +508,15 @@ export class TakeAnalyzer {
     this.startTs = null;
     this.lastTs = null;
     this.lastVoicedTs = null;
-    this.prevVoicedFrame = null;
     this.voicedFrames = 0;
-    this.stablePairs = 0;
-    this.totalPairs = 0;
+    this.stableFrames = 0;
+    this.judgedFrames = 0;
     this.minMidi = null;
     this.maxMidi = null;
-    this.currentPhraseFrames = [];
+    this.tracker = new HeldToneTracker();
+    this._resetPhrase();
     this.saggingPhrases = 0;
     this.lastSagEvent = null;
-    this.steadyRunMs = 0;
     this.activeHint = {
       text: 'Singe frei los oder starte eine Übung – deine Linie zeigt dir sofort jede Schwankung.',
       severity: 'neutral',
@@ -477,33 +525,93 @@ export class TakeAnalyzer {
     };
   }
 
-  _evaluatePhrase(frames, endTs) {
-    if (frames.length < 5) return false;
-    const phraseDuration = frames[frames.length - 1].timestamp - frames[0].timestamp;
-    if (phraseDuration < 350) return false;
+  _resetPhrase() {
+    this.tracker.reset();
+    this.phraseStartTs = null;
+    this.tailFrames = [];
+    this.heldMidi = null; // aktueller Bezugston für die Stabilität
+    this.noteMidi = null; // Tonhöhe, mit der die aktuelle Note begonnen hat
+    this.pendingFrames = []; // noch nicht bewertete Frames abseits des Bezugstons
+    this.steadyRunMs = 0;
+  }
 
-    const phraseEnd = frames[frames.length - 1].timestamp;
-    const cutoffStart = phraseEnd - this.sagWindowMs;
+  /** Absacken der laufenden Phrase in Cent gegenüber der gehaltenen letzten Note (0 = nicht abgesackt). */
+  _phraseSagCents() {
+    if (this.noteMidi === null || this.lastVoicedTs - this.phraseStartTs < 350) return 0;
+    const endMidi = this.tailFrames.reduce((sum, f) => sum + f.midi, 0) / this.tailFrames.length;
+    const cents = Math.round((this.noteMidi - endMidi) * 100);
+    return cents >= this.sagCentsThreshold && cents <= this.sagCentsMax ? cents : 0;
+  }
 
-    const refFrames = frames.filter((f) => f.timestamp <= cutoffStart);
-    const tailFrames = frames.filter((f) => f.timestamp >= phraseEnd - 120);
-
-    const usedRef = refFrames.length >= 2 ? refFrames.slice(-Math.min(10, refFrames.length)) : frames.slice(0, Math.max(2, Math.floor(frames.length / 2)));
-    const usedTail = tailFrames.length >= 2 ? tailFrames : frames.slice(-2);
-
-    const refMidi = medianOf(usedRef.map((f) => f.midi));
-    const endMidi = medianOf(usedTail.map((f) => f.midi));
-    const sagCents = (refMidi - endMidi) * 100;
-
-    if (sagCents > this.sagCentsThreshold) {
+  _endPhrase(endTs) {
+    const cents = this._phraseSagCents();
+    if (cents > 0) {
       this.saggingPhrases += 1;
-      this.lastSagEvent = { ts: endTs, cents: Math.round(sagCents) };
+      this.lastSagEvent = { ts: endTs, cents };
       this._setHint(
         'Spannung bis nach der letzten Silbe halten – Ton ist am Ende abgesackt.',
         'warn',
         endTs
       );
+    }
+    this._resetPhrase();
+  }
+
+  /** 1 bis 5 ct Abweichung vom gehaltenen Ton, danach fallend auf 0 bei 20 ct. */
+  _toneCredit(avg) {
+    const offCents = Math.abs(avg - this.heldMidi) * 100;
+    return Math.max(0, Math.min(1, (this.stableDiffThreshold - offCents) / 15));
+  }
+
+  _startTone(midi) {
+    this.heldMidi = midi;
+    this.pendingFrames = [];
+  }
+
+  /** Bewertet ein Frame gegen den gehaltenen Ton; Notenwechsel zählen weder positiv noch negativ. */
+  _judgeStability(midi, ts) {
+    const { avg, steady } = this.tracker.push(midi, ts);
+    const offCents = (m) => (this.heldMidi === null ? Infinity : Math.abs(m - this.heldMidi) * 100);
+    if (offCents(avg) <= this.stableDiffThreshold) {
+      this.judgedFrames += this.pendingFrames.length + 1;
+      this.stableFrames += this._toneCredit(avg);
+      this.pendingFrames = [];
       return true;
+    }
+
+    const pending = this.pendingFrames;
+    pending.push({ ts, avg });
+    const offToneMs = ts - pending[0].ts;
+
+    // Neue Note: die Frames auf dem neuen Ton zählen, der Übergang davor nur, wenn er zu lang war
+    const flatMidi = this.tracker.flatMidi();
+    const isFlatNote = flatMidi !== null && offCents(flatMidi) >= this.noteChangeCents;
+    if (isFlatNote || (steady && offCents(avg) >= this.noteChangeCents)) {
+      const onTone = Math.min(pending.length, 6);
+      const isQuickChange = offToneMs <= (isFlatNote ? 300 : this.maxTransitionMs);
+      this.judgedFrames += isQuickChange ? onTone : pending.length;
+      this.stableFrames += onTone;
+      this._startTone(isFlatNote ? flatMidi : avg);
+      this.noteMidi = this.heldMidi;
+      if (isFlatNote) this.tracker.restartOnFlat();
+      return true;
+    }
+
+    if (offToneMs >= this.resettleMs) {
+      // Weites Vibrato oder leicht verschobener Ton: Mitte der letzten 700 ms wird Bezugston, falls sie nicht wandert
+      const mean = (list) => list.reduce((sum, p) => sum + p.avg, 0) / list.length;
+      const half = Math.floor(pending.length / 2);
+      if (Math.abs(mean(pending.slice(0, half)) - mean(pending.slice(half))) <= 0.10) {
+        const settled = [...pending];
+        const isNewNote = offCents(mean(settled)) >= this.noteChangeCents;
+        this._startTone(mean(settled));
+        if (isNewNote) this.noteMidi = this.heldMidi;
+        this.judgedFrames += settled.length;
+        for (const p of settled) this.stableFrames += this._toneCredit(p.avg);
+        return true;
+      }
+      pending.shift();
+      this.judgedFrames += 1;
     }
     return false;
   }
@@ -531,55 +639,34 @@ export class TakeAnalyzer {
     const midi = Number.isFinite(frame.midi) ? frame.midi : hzToMidi(frame.f0);
     const isVoiced = Boolean(frame.voiced) && Number.isFinite(midi);
 
-    if (!isVoiced) {
-      if (
-        this.currentPhraseFrames.length > 0 &&
-        this.lastVoicedTs !== null &&
-        ts - this.lastVoicedTs >= this.silenceThresholdMs
-      ) {
-        this._evaluatePhrase(this.currentPhraseFrames, ts);
-        this.currentPhraseFrames = [];
-        this.steadyRunMs = 0;
-      }
-      return;
-    }
-
     if (
-      this.currentPhraseFrames.length > 0 &&
-      this.lastVoicedTs !== null &&
+      this.phraseStartTs !== null &&
       ts - this.lastVoicedTs >= this.silenceThresholdMs
     ) {
-      this._evaluatePhrase(this.currentPhraseFrames, this.lastVoicedTs + this.silenceThresholdMs);
-      this.currentPhraseFrames = [];
-      this.steadyRunMs = 0;
-      this.prevVoicedFrame = null;
+      this._endPhrase(isVoiced ? this.lastVoicedTs + this.silenceThresholdMs : ts);
     }
+    if (!isVoiced) return;
 
     this.voicedFrames += 1;
     if (this.minMidi === null || midi < this.minMidi) this.minMidi = midi;
     if (this.maxMidi === null || midi > this.maxMidi) this.maxMidi = midi;
 
-    if (this.prevVoicedFrame && ts - this.prevVoicedFrame.timestamp <= 140) {
-      const dt = Math.max(0, ts - this.prevVoicedFrame.timestamp);
-      const diffCents = Math.abs(midi - this.prevVoicedFrame.midi) * 100;
-      this.totalPairs += 1;
-      if (diffCents <= this.stableDiffThreshold) {
-        this.stablePairs += 1;
-      }
-      if (diffCents <= 18) {
-        this.steadyRunMs += dt;
-        if (this.steadyRunMs >= 1800) {
-          this._setHint('Sehr ruhige, stabile Tonführung – genau so weitertragen.', 'good', ts);
-        }
-      } else {
-        this.steadyRunMs = Math.max(0, this.steadyRunMs - dt * 0.5);
-      }
-    }
-
-    const entry = { midi, dbfs: frame.dbfs ?? -20, timestamp: ts };
-    this.currentPhraseFrames.push(entry);
-    this.prevVoicedFrame = entry;
+    const rawMidi = Number.isFinite(frame.rawMidi) ? frame.rawMidi : midi;
+    const dt = this.phraseStartTs !== null ? Math.max(0, ts - this.lastVoicedTs) : 0;
+    if (this.phraseStartTs === null) this.phraseStartTs = ts;
     this.lastVoicedTs = ts;
+
+    this.tailFrames.push({ ts, midi: rawMidi });
+    while (this.tailFrames[0].ts <= ts - 120) this.tailFrames.shift();
+
+    if (this._judgeStability(rawMidi, ts)) {
+      this.steadyRunMs += dt;
+      if (this.steadyRunMs >= 1800) {
+        this._setHint('Sehr ruhige, stabile Tonführung – genau so weitertragen.', 'good', ts);
+      }
+    } else {
+      this.steadyRunMs = Math.max(0, this.steadyRunMs - dt * 0.5);
+    }
 
     if (ts >= this.activeHint.lockedUntil && this.activeHint.severity !== 'neutral' && this.steadyRunMs < 1500) {
       this._setHint('Achte auf gleichmäßigen Atemfluss und ruhige Phrasenenden.', 'neutral', ts);
@@ -603,8 +690,8 @@ export class TakeAnalyzer {
     const durationSec = this.startTs !== null
       ? Math.max(1, Math.round(((this.lastTs ?? endTs) - this.startTs) / 1000))
       : 0;
-    const stabilityPct = this.totalPairs > 0
-      ? Math.round((this.stablePairs / this.totalPairs) * 100)
+    const stabilityPct = this.judgedFrames > 0
+      ? Math.round((this.stableFrames / this.judgedFrames) * 100)
       : 0;
     const hasRange = this.minMidi !== null && this.maxMidi !== null;
     const minNote = hasRange ? midiToNoteName(this.minMidi) : '--';
@@ -618,7 +705,8 @@ export class TakeAnalyzer {
       minNote,
       maxNote,
       rangeText: hasRange ? `${minNote} – ${maxNote}` : '--',
-      saggingPhrases: this.saggingPhrases
+      // Auch die noch offene letzte Phrase zählen, falls direkt nach dem Ton gestoppt wird
+      saggingPhrases: this.saggingPhrases + (this._phraseSagCents() > 0 ? 1 : 0)
     };
   }
 }
@@ -632,7 +720,7 @@ export class HoldToneDrill {
   }
 
   reset() {
-    this.anchorSamples = [];
+    this.tracker = new HeldToneTracker();
     this.targetMidi = null;
     this.heldMs = 0;
     this.outOfRangeMs = 0;
@@ -643,34 +731,40 @@ export class HoldToneDrill {
     this.completions = 0;
   }
 
-  pushFrame({ voiced, midi, timestamp }) {
+  _setTarget(midi) {
+    this.targetMidi = midi;
+    this.heldMs = 300; // so lange stand der Ton bereits ruhig
+    this.outOfRangeMs = 0;
+    this.diffCents = 0;
+    this.inRange = true;
+    this.completed = false;
+  }
+
+  pushFrame({ voiced, midi, rawMidi, timestamp }) {
     const ts = Number.isFinite(timestamp) ? timestamp : Date.now();
     const dt = this.lastTs !== null ? Math.min(120, Math.max(0, ts - this.lastTs)) : 20;
     this.lastTs = ts;
+    const sungMidi = Number.isFinite(rawMidi) ? rawMidi : midi;
 
-    if (!voiced || !Number.isFinite(midi)) {
+    if (!voiced || !Number.isFinite(sungMidi)) {
       this.inRange = false;
       this.outOfRangeMs += dt;
-      if (this.outOfRangeMs >= 450 && !this.completed) {
-        this.heldMs = 0;
-        this.anchorSamples = [];
+      if (this.outOfRangeMs >= 450) {
+        // Nach einer Pause beginnt ein neuer Versuch; „Geschafft“ bleibt bis zum nächsten Zielton stehen
+        this.tracker.reset();
         this.targetMidi = null;
+        if (!this.completed) this.heldMs = 0;
       }
       return this.getState();
     }
 
+    const { avg, steady } = this.tracker.push(sungMidi, ts);
     if (this.targetMidi === null) {
-      this.anchorSamples.push(midi);
-      if (this.anchorSamples.length >= 4) {
-        this.targetMidi = medianOf(this.anchorSamples);
-        this.heldMs = 0;
-        this.outOfRangeMs = 0;
-        this.completed = false;
-      }
+      if (steady) this._setTarget(avg);
       return this.getState();
     }
 
-    const diff = (midi - this.targetMidi) * 100;
+    const diff = (avg - this.targetMidi) * 100;
     this.diffCents = Math.round(diff);
 
     if (Math.abs(diff) <= this.toleranceCents) {
@@ -687,7 +781,9 @@ export class HoldToneDrill {
     } else {
       this.inRange = false;
       this.outOfRangeMs += dt;
-      if (this.outOfRangeMs > this.graceMs && !this.completed) {
+      if (steady && (Math.abs(diff) > 50 || this.heldMs === 0)) {
+        this._setTarget(avg);
+      } else if (this.outOfRangeMs > this.graceMs && !this.completed) {
         this.heldMs = Math.max(0, this.heldMs - dt * 1.5);
       }
     }
@@ -709,6 +805,49 @@ export class HoldToneDrill {
       completions: this.completions
     };
   }
+}
+
+/** Sammelt die Töne eines Kalibrierungsschritts: Schritt 1/3 = 2,5 s Ton, Schritt 2 = Glide bis „Fertig“ (max. 10 s). */
+export class CalibrationCollector {
+  constructor(step) {
+    this.isGlide = step === 2;
+    this.neededMs = this.isGlide ? 10000 : 2500;
+    this.samples = [];
+    this.collectedMs = 0;
+  }
+
+  pushFrame({ voiced, midi, rawMidi, timestamp }) {
+    const sungMidi = Number.isFinite(rawMidi) ? rawMidi : midi;
+    const last = this.samples[this.samples.length - 1];
+    if (voiced && Number.isFinite(sungMidi)) {
+      // Beim Halteton zählt nur gesungene Zeit, beim Glide die Zeit seit dem ersten Ton
+      if (last && !this.isGlide) this.collectedMs += Math.min(100, timestamp - last.ts);
+      this.samples.push({ ts: timestamp, midi: sungMidi });
+    }
+    if (this.isGlide && this.samples.length) this.collectedMs = timestamp - this.samples[0].ts;
+    return this.isDone();
+  }
+
+  isDone() {
+    return this.collectedMs >= this.neededMs;
+  }
+
+  getProgressPct() {
+    return Math.min(100, Math.round((this.collectedMs / this.neededMs) * 100));
+  }
+
+  /** Halteton: Median. Glide: Tonhöhe der letzten ~300 ms, also dort, wo aufgehört wurde. */
+  getResultMidi() {
+    if (!this.samples.length) return null;
+    const endTs = this.samples[this.samples.length - 1].ts;
+    const used = this.isGlide ? this.samples.filter((s) => s.ts > endTs - 300) : this.samples;
+    return Math.round(medianOf(used.map((s) => s.midi)));
+  }
+}
+
+/** Profile vor Version 2 enthalten eine zu früh (mitten im Glide) gemessene Übergangszone. */
+export function needsRecalibration(profile) {
+  return Boolean(profile && profile.calibrated && !(profile.calVersion >= 2));
 }
 
 export class PassaggioSlideDrill {
@@ -822,7 +961,7 @@ function initApp() {
     calActive: false,
     calStep: 1,
     calCollecting: false,
-    calStepSamples: [],
+    calCollector: null,
     calCaptured: {
       lowMidi: null,
       passaggioMidi: null,
@@ -1496,14 +1635,14 @@ function initApp() {
       if (dom.drillMetric) {
         dom.drillMetric.textContent = st.completed
           ? `Geschafft! (${st.completions}×)`
-          : `${(st.heldMs / 1000).toFixed(1)} / 5.0 s${st.targetMidi !== null ? ` · Ziel ${st.targetNote}` : ''}`;
+          : `${(st.heldMs / 1000).toFixed(1)} / 5.0 s${st.targetMidi !== null ? ` · Ziel ${st.targetNote}` : ''}${st.completions > 0 ? ` · ${st.completions}× geschafft` : ''}`;
       }
       if (dom.drillProgressFill) {
         dom.drillProgressFill.style.width = `${st.progressPct}%`;
       }
       if (st.completed && dom.liveHintBanner && dom.liveHintText) {
         dom.liveHintBanner.dataset.severity = 'good';
-        dom.liveHintText.textContent = `Stark! Ton ${st.targetNote} sauber 5 Sekunden ohne Absacken gehalten.`;
+        dom.liveHintText.textContent = `Stark! Ton${st.targetMidi !== null ? ` ${st.targetNote}` : ''} sauber 5 Sekunden ohne Absacken gehalten.`;
       }
     } else if (state.drillMode === 'slide') {
       const st = state.slideDrill.getState();
@@ -2473,7 +2612,7 @@ function initApp() {
     2: {
       badge: 'Schritt 2 von 3 · Übergangszone',
       title: 'Übergangszone (Passaggio)',
-      instruction: 'Singe einen bequemen mittleren Ton und gleite langsam hoch bis dorthin, wo deine Stimme leichter in die Kopfstimme wechseln will.'
+      instruction: 'Singe einen bequemen mittleren Ton und gleite langsam hoch. Hör genau dort auf, wo deine Stimme leichter in die Kopfstimme wechseln will, und tippe dann auf „Fertig“ (höchstens 10 Sekunden).'
     },
     3: {
       badge: 'Schritt 3 von 3 · Hoher Bereich',
@@ -2486,7 +2625,7 @@ function initApp() {
     state.calActive = true;
     state.calStep = 1;
     state.calCollecting = false;
-    state.calStepSamples = [];
+    state.calCollector = null;
     state.calCaptured = { lowMidi: null, passaggioMidi: null, highMidi: null };
 
     if (dom.calModal) dom.calModal.hidden = false;
@@ -2511,8 +2650,13 @@ function initApp() {
     if (dom.calProgressFill) dom.calProgressFill.style.width = '0%';
     if (dom.calStatusHint) dom.calStatusHint.textContent = 'Tippe unten auf Start und singe los.';
     if (dom.btnCalAction) {
-      dom.btnCalAction.textContent = state.calCollecting ? 'Misst… weiter singen' : 'Messung starten';
-      dom.btnCalAction.disabled = state.calCollecting;
+      const isGlide = state.calStep === 2;
+      dom.btnCalAction.textContent = !state.calCollecting
+        ? 'Messung starten'
+        : isGlide
+          ? 'Fertig'
+          : 'Misst… weiter singen';
+      dom.btnCalAction.disabled = state.calCollecting && !isGlide;
     }
     dom.calDots.forEach((dot) => {
       const stepNum = Number(dot.dataset.calDot);
@@ -2524,7 +2668,7 @@ function initApp() {
   async function startCalibrationStepMeasurement() {
     try {
       await ensureAudioPipeline();
-      state.calStepSamples = [];
+      state.calCollector = new CalibrationCollector(state.calStep);
       state.calCollecting = true;
       updateCalibrationStepUI();
     } catch (err) {
@@ -2540,36 +2684,38 @@ function initApp() {
       dom.calLiveHz.textContent = frame.voiced && frame.f0 ? `${Math.round(frame.f0)} Hz` : '-- Hz';
     }
 
-    if (!state.calCollecting || !frame.voiced || !Number.isFinite(frame.midi)) return;
+    if (!state.calCollecting) return;
 
-    state.calStepSamples.push(frame.midi);
-    const needed = state.calStep === 2 ? 45 : 35; // ~0.7–1.0s stabile Frames
-    const pct = Math.min(100, Math.round((state.calStepSamples.length / needed) * 100));
-    if (dom.calProgressFill) dom.calProgressFill.style.width = `${pct}%`;
-    if (dom.calStatusHint) dom.calStatusHint.textContent = 'Super, Ton wird erfasst…';
-
-    if (state.calStepSamples.length >= needed) {
-      finishCalibrationStep();
+    const isDone = state.calCollector.pushFrame(frame);
+    if (dom.calProgressFill) dom.calProgressFill.style.width = `${state.calCollector.getProgressPct()}%`;
+    if (frame.voiced && dom.calStatusHint) {
+      dom.calStatusHint.textContent = state.calStep === 2
+        ? 'Gleite weiter hoch und tippe am Übergang auf „Fertig“.'
+        : 'Super, Ton wird erfasst…';
     }
+
+    if (isDone) finishCalibrationStep();
   }
 
   async function finishCalibrationStep() {
     state.calCollecting = false;
-    const samples = [...state.calStepSamples];
+    const resultMidi = state.calCollector.getResultMidi();
+    if (resultMidi === null) {
+      updateCalibrationStepUI();
+      if (dom.calStatusHint) dom.calStatusHint.textContent = 'Kein Ton erkannt – bitte noch einmal messen.';
+      return;
+    }
 
     if (state.calStep === 1) {
-      state.calCaptured.lowMidi = Math.round(medianOf(samples));
+      state.calCaptured.lowMidi = resultMidi;
       state.calStep = 2;
       updateCalibrationStepUI();
     } else if (state.calStep === 2) {
-      const sorted = [...samples].sort((a, b) => a - b);
-      // Übergangszone liegt typischerweise im oberen Drittel des Glides nach oben
-      const upperIdx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.72));
-      state.calCaptured.passaggioMidi = Math.round(sorted[upperIdx]);
+      state.calCaptured.passaggioMidi = resultMidi;
       state.calStep = 3;
       updateCalibrationStepUI();
     } else if (state.calStep === 3) {
-      state.calCaptured.highMidi = Math.round(medianOf(samples));
+      state.calCaptured.highMidi = resultMidi;
 
       let low = state.calCaptured.lowMidi ?? 48;
       let pass = state.calCaptured.passaggioMidi ?? 62;
@@ -2583,6 +2729,7 @@ function initApp() {
 
       const saved = await saveVoiceProfile({
         calibrated: true,
+        calVersion: 2,
         lowMidi: low,
         lowHz: Number(midiToHz(low).toFixed(2)),
         passaggioMidi: pass,
@@ -3003,7 +3150,10 @@ function initApp() {
     // Calibration Modal
     dom.btnStartCalibration?.addEventListener('click', openCalibrationModal);
     dom.btnCalSkip?.addEventListener('click', () => closeCalibrationModal(true));
-    dom.btnCalAction?.addEventListener('click', startCalibrationStepMeasurement);
+    dom.btnCalAction?.addEventListener('click', () => {
+      if (state.calCollecting) finishCalibrationStep();
+      else startCalibrationStepMeasurement();
+    });
 
     // Spotify OAuth PKCE & Bluetooth-Offset Settings
     dom.spotifyClientIdInput?.addEventListener('change', () => {
@@ -3275,6 +3425,13 @@ function initApp() {
       }
     } else if (!state.profile.calibrated && !localStorage.getItem(LS_ONBOARDING_SKIPPED)) {
       openCalibrationModal();
+    } else if (needsRecalibration(state.profile) && !localStorage.getItem(LS_RECAL_ASKED)) {
+      localStorage.setItem(LS_RECAL_ASKED, '1');
+      openCalibrationModal();
+      if (dom.calStatusHint) {
+        dom.calStatusHint.textContent =
+          'Deine Übergangszone wurde bisher ungenau gemessen. Bitte miss einmal neu – dein altes Profil bleibt bis dahin erhalten.';
+      }
     }
 
     state.rafId = requestAnimationFrame(renderLoop);

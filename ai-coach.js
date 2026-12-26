@@ -128,7 +128,7 @@ Halte dich exakt an das geforderte JSON-Schema mit diesen 4 Bereichen:
     : 'Stimmprofil: noch nicht kalibriert.';
 
   const statsInfo = stats
-    ? `Gemessene Take-Daten: Dauer ${Math.round(stats.durationSec || 0)} s, Ton-Stabilität ${stats.stabilityPct ?? 0} %, Tonumfang dieses Takes ${stats.rangeText || '–'}, abgesackte Phrasenenden (> 25 ct in letzten 300 ms): ${stats.saggingPhrases ?? 0}.`
+    ? `Gemessene Take-Daten: Dauer ${Math.round(stats.durationSec || 0)} s, Ton-Stabilität ${stats.stabilityPct ?? 0} %, Tonumfang dieses Takes ${stats.rangeText || '–'}, abgesackte Phrasenenden (letzter Ton um 25–80 ct gefallen): ${stats.saggingPhrases ?? 0}.`
     : '';
 
   const userPrompt = `${songInfo}
