@@ -1019,6 +1019,61 @@ body {
   flex-shrink: 0;
 }
 
+.history-item[aria-pressed]::before {
+  content: '';
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--text-muted);
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.history-item[aria-pressed] > div {
+  flex: 1;
+}
+
+.history-item[aria-pressed='true'] {
+  border-color: var(--emerald);
+}
+
+.history-item[aria-pressed='true']::before {
+  content: '✓' / '';
+  background-color: var(--emerald);
+  border-color: var(--emerald);
+  color: #000000;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.history-btn {
+  min-height: 48px;
+  padding: 8px 12px;
+  font-size: 13.5px;
+}
+
+.history-select-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0;
+  background-color: var(--surface);
+}
+
+.history-select-bar .history-btn {
+  flex: 1 1 auto;
+}
+
+.take-not-saved {
+  margin: 0;
+  color: var(--amber);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
 .empty-hint {
   margin: 0;
   font-size: 13px;
@@ -1292,17 +1347,39 @@ body {
   left: 50%;
   bottom: calc(var(--nav-height) + var(--safe-bottom) + 14px);
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
   max-width: calc(100vw - 28px);
   background-color: var(--surface-elevated);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   padding: 10px 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   font-size: 13px;
   font-weight: 600;
   z-index: 80;
   text-align: center;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7);
+}
+
+/* Update-Hinweis und Aufnahme-Button nicht verdecken */
+body:has(.update-bar:not([hidden])) .toast,
+.toast:has(.toast-undo:not([hidden])) {
+  bottom: calc(var(--nav-height) + var(--safe-bottom) + 96px);
+}
+
+.toast-undo {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--emerald);
+  font: inherit;
+  font-size: 14px;
+  min-height: 48px;
+  padding: 0 10px;
+  cursor: pointer;
 }
 
 .btn-danger-outline {

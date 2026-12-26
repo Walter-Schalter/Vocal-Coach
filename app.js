@@ -13,8 +13,9 @@ import {
   saveVoiceProfile,
   saveTakeSession,
   updateTakeSessionAiFeedback,
-  getRecentSessions,
-  deleteSession
+  getAllSessions,
+  deleteSessions,
+  restoreSessions
 } from './db.js';
 
 import {
@@ -110,6 +111,12 @@ export function formatAiScore(score, unit = '') {
 /** Stabilität als Text; null = zu wenig gehaltene Töne für eine ehrliche Aussage. */
 export function formatStability(pct) {
   return Number.isFinite(pct) ? `${pct} %` : '– (Zu wenig gehaltene Töne)';
+}
+
+/** Grund, warum ein Take nicht gespeichert wird, oder null. */
+export function takeRejectReason(lengthMs, voicedFrames) {
+  if (lengthMs < 3000) return 'zu kurz';
+  return voicedFrames > 0 ? null : 'kein Gesang erkannt';
 }
 
 /** Liest die Versionsnummer aus dem Quelltext von sw.js (einzige Stelle, an der sie steht). */
@@ -1022,6 +1029,8 @@ function initApp() {
     slideDrill: new PassaggioSlideDrill(),
     currentTakeSummary: null,
     currentTakeSessionId: null,
+    historyLimit: 20,
+    selectedSessionIds: null, // Set der ausgewählten Takes, null = kein Auswahlmodus
 
     // Target-Bar & Spotify Live-Sync
     octaveShift: 0,
@@ -1039,6 +1048,7 @@ function initApp() {
     activeLyricIndex: -1,
 
     toastTimer: null,
+    toastAction: null,
     appVersion: null, // Version des laufenden Codes
     swRegistration: null,
     lastUpdateCheckMs: 0,
@@ -1144,6 +1154,13 @@ function initApp() {
     backupFileInput: $('#backup-file-input'),
     historyCount: $('#history-count'),
     historyList: $('#history-list'),
+    btnHistorySelect: $('#btn-history-select'),
+    btnHistoryMore: $('#btn-history-more'),
+    historySelectBar: $('#history-select-bar'),
+    historySelectInfo: $('#history-select-info'),
+    btnHistoryAll: $('#btn-history-all'),
+    btnHistoryCancel: $('#btn-history-cancel'),
+    btnHistoryDelete: $('#btn-history-delete'),
 
     calModal: $('#calibration-modal'),
     calStepBadge: $('#cal-step-badge'),
@@ -1178,6 +1195,8 @@ function initApp() {
     aiExerciseText: $('#ai-exercise-text'),
     btnTakeDismiss: $('#btn-take-dismiss'),
     btnTakeRetry: $('#btn-take-retry'),
+    btnTakeDelete: $('#btn-take-delete'),
+    takeNotSaved: $('#take-not-saved'),
 
     historyDetailModal: $('#history-detail-modal'),
     btnHistClose: $('#btn-hist-close'),
@@ -1190,19 +1209,30 @@ function initApp() {
     btnCheckUpdate: $('#btn-check-update'),
     updateStatus: $('#update-status'),
 
-    toast: $('#toast')
+    toast: $('#toast'),
+    toastText: $('#toast-text'),
+    btnToastUndo: $('#btn-toast-undo')
   };
 
-  function showToast(msg, ms = 2800) {
-    if (!dom.toast) return;
-    dom.toast.textContent = msg;
-    dom.toast.hidden = false;
-    dom.toast.classList.add('is-visible');
+  function hideToast() {
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      dom.toast.classList.remove('is-visible');
-      dom.toast.hidden = true;
-    }, ms);
+    state.toastAction = null;
+    dom.toast.classList.remove('is-visible');
+    dom.toast.hidden = true;
+  }
+
+  /** Mit undo erscheint zusätzlich der Button „Rückgängig“. */
+  function showToast(msg, ms = 2800, undo = null) {
+    if (!dom.toast) return;
+    state.toastAction = undo;
+    dom.btnToastUndo.hidden = !undo;
+    dom.toast.hidden = false;
+    dom.toastText.textContent = msg;
+    dom.toast.classList.add('is-visible');
+    // Der gedrückte Lösch-Button ist verschwunden: Fokus für Screenreader und Tastatur weitergeben
+    if (undo) dom.btnToastUndo.focus();
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(hideToast, ms);
   }
 
   function escapeHtml(str) {
@@ -1218,6 +1248,7 @@ function initApp() {
   function switchTab(tabName) {
     if (!dom.views[tabName]) return;
     if (tabName !== state.activeTab) finishActiveRecording();
+    if (state.selectedSessionIds) setHistorySelection(null);
     state.activeTab = tabName;
     for (const [key, view] of Object.entries(dom.views)) {
       if (!view) continue;
@@ -1823,6 +1854,7 @@ function initApp() {
 
     const now = performance.now();
     const summary = state.analyzer.getSummary(now);
+    const rejectReason = takeRejectReason(now - state.recStartWallMs, summary.voicedFrames);
     if (summary.durationSec === 0 && state.recStartWallMs > 0) {
       summary.durationSec = Math.max(1, Math.round((now - state.recStartWallMs) / 1000));
     }
@@ -1849,29 +1881,35 @@ function initApp() {
       slide: 'Übergangs-Slide'
     };
 
-    try {
-      const saved = await saveTakeSession({
-        songId: state.activeSong?.id || null,
-        songTitle: state.activeSong?.title || 'Freier Gesang',
-        songArtist: state.activeSong?.artist || '',
-        modeLabel: modeLabels[state.drillMode] || 'Gesangs-Take',
-        durationSec: summary.durationSec,
-        stabilityPct: summary.stabilityPct,
-        minNote: summary.minNote,
-        maxNote: summary.maxNote,
-        rangeText: summary.rangeText,
-        saggingPhrases: summary.saggingPhrases,
-        aiScore: null,
-        aiFeedback: null
-      });
-      state.currentTakeSessionId = saved.id;
-      state.sessions = await getRecentSessions(20);
-      renderHistory();
-    } catch (err) {
-      console.warn('Take-Speicherung fehlgeschlagen:', err);
-      state.currentTakeSessionId = null;
+    state.currentTakeSessionId = null;
+    if (!rejectReason) {
+      try {
+        const saved = await saveTakeSession({
+          songId: state.activeSong?.id || null,
+          songTitle: state.activeSong?.title || 'Freier Gesang',
+          songArtist: state.activeSong?.artist || '',
+          modeLabel: modeLabels[state.drillMode] || 'Gesangs-Take',
+          durationSec: summary.durationSec,
+          stabilityPct: summary.stabilityPct,
+          minNote: summary.minNote,
+          maxNote: summary.maxNote,
+          rangeText: summary.rangeText,
+          saggingPhrases: summary.saggingPhrases,
+          aiScore: null,
+          aiFeedback: null
+        });
+        state.currentTakeSessionId = saved.id;
+        await refreshHistory();
+      } catch (err) {
+        console.warn('Take-Speicherung fehlgeschlagen:', err);
+      }
     }
 
+    if (dom.btnTakeDelete) dom.btnTakeDelete.hidden = !state.currentTakeSessionId;
+    if (dom.takeNotSaved) {
+      dom.takeNotSaved.hidden = Boolean(state.currentTakeSessionId);
+      dom.takeNotSaved.textContent = `Nicht gespeichert (${rejectReason || 'Fehler beim Speichern'})`;
+    }
     openTakeModal(summary, modeLabels[state.drillMode] || 'Gesangs-Take');
   }
 
@@ -2663,7 +2701,7 @@ function initApp() {
     try {
       const result = await importBackup(await file.text());
       state.songs = await getAllSongs();
-      state.sessions = await getRecentSessions(20);
+      state.sessions = await getAllSessions();
       const profile = await getVoiceProfile();
       if (profile?.calibrated) state.profile = profile;
       state.freeViewCenter = null;
@@ -2962,6 +3000,9 @@ function initApp() {
       dom.btnAskAi.textContent = 'KI hört deine Aufnahme an…';
     }
 
+    // Die Antwort gehört zu diesem Take, auch wenn er inzwischen gelöscht oder ein neuer aufgenommen wurde
+    const take = state.currentTakeSummary;
+    const sessionId = state.currentTakeSessionId;
     try {
       const modelId = resolveModelId(settings);
       const feedback = await requestAiVocalCoaching({
@@ -2974,20 +3015,21 @@ function initApp() {
         modelId
       });
 
-      if (state.currentTakeSessionId) {
-        await updateTakeSessionAiFeedback(state.currentTakeSessionId, feedback);
-        state.sessions = await getRecentSessions(20);
+      if (sessionId) {
+        await updateTakeSessionAiFeedback(sessionId, feedback);
+        await refreshHistory();
       }
 
-      renderAiResultCard(feedback);
+      if (state.currentTakeSummary === take) renderAiResultCard(feedback);
     } catch (err) {
       console.error(err);
+      if (state.currentTakeSummary !== take) return;
       if (dom.takeAiErrorText) {
         dom.takeAiErrorText.textContent = err.message || 'KI-Analyse fehlgeschlagen.';
       }
       if (dom.takeAiError) dom.takeAiError.hidden = false;
     } finally {
-      if (dom.btnAskAi) {
+      if (dom.btnAskAi && state.currentTakeSummary === take) {
         dom.btnAskAi.disabled = false;
         dom.btnAskAi.textContent = 'Erneut analysieren';
       }
@@ -3088,18 +3130,33 @@ function initApp() {
     }
   }
 
+  async function refreshHistory() {
+    state.sessions = await getAllSessions();
+    renderHistory();
+  }
+
   function renderHistory() {
+    const total = state.sessions.length;
+    const shown = state.sessions.slice(0, state.historyLimit);
+    const selected = state.selectedSessionIds;
+
     if (dom.historyCount) {
-      dom.historyCount.textContent = `${state.sessions.length}`;
+      dom.historyCount.textContent = total > shown.length ? `${shown.length} von ${total}` : `${total}`;
     }
+    if (dom.btnHistorySelect) dom.btnHistorySelect.hidden = Boolean(selected) || total === 0;
+    if (dom.btnHistoryMore) {
+      dom.btnHistoryMore.hidden = total <= shown.length;
+      dom.btnHistoryMore.textContent = `Mehr anzeigen (noch ${total - shown.length})`;
+    }
+    renderHistorySelection();
     if (!dom.historyList) return;
 
-    if (!state.sessions.length) {
+    if (!total) {
       dom.historyList.innerHTML = '<p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>';
       return;
     }
 
-    dom.historyList.innerHTML = state.sessions
+    dom.historyList.innerHTML = shown
       .map((s) => {
         const dateStr = new Date(s.createdAt).toLocaleDateString('de-DE', {
           day: '2-digit',
@@ -3111,7 +3168,7 @@ function initApp() {
           ? formatAiScore(s.aiScore, ' Pkt')
           : Number.isFinite(s.stabilityPct) ? `${s.stabilityPct} %` : '–';
         return `
-          <button type="button" class="history-item" data-session-id="${escapeHtml(s.id)}">
+          <button type="button" class="history-item" data-session-id="${escapeHtml(s.id)}"${selected ? ` aria-pressed="${selected.has(s.id)}"` : ''}>
             <div>
               <span class="history-item-title">${escapeHtml(s.songTitle || 'Freies Singen')}</span>
               <span class="history-item-meta">${dateStr} · Stabilität ${formatStability(s.stabilityPct)} · ${escapeHtml(s.rangeText || '–')}</span>
@@ -3121,6 +3178,61 @@ function initApp() {
         `;
       })
       .join('');
+  }
+
+  function renderHistorySelection() {
+    const selected = state.selectedSessionIds;
+    if (dom.historySelectBar) dom.historySelectBar.hidden = !selected;
+    if (!selected) return;
+
+    const total = state.sessions.length;
+    const notShown = state.sessions.slice(state.historyLimit).filter((s) => selected.has(s.id)).length;
+    if (dom.historySelectInfo) {
+      dom.historySelectInfo.textContent =
+        `${selected.size} von ${total} ausgewählt` + (notShown ? `, davon ${notShown} noch nicht angezeigt` : '');
+    }
+    if (dom.btnHistoryDelete) {
+      dom.btnHistoryDelete.textContent = `Löschen (${selected.size})`;
+      dom.btnHistoryDelete.disabled = selected.size === 0;
+    }
+  }
+
+  function setHistorySelection(selectedIds) {
+    state.selectedSessionIds = selectedIds;
+    renderHistory();
+  }
+
+  function onHistoryItemClick(item) {
+    const session = state.sessions.find((s) => String(s.id) === item.dataset.sessionId);
+    if (!session) return;
+    const selected = state.selectedSessionIds;
+    if (!selected) {
+      openHistoryDetail(session.id);
+      return;
+    }
+    if (!selected.delete(session.id)) selected.add(session.id);
+    item.setAttribute('aria-pressed', String(selected.has(session.id)));
+    renderHistorySelection();
+  }
+
+  async function deleteSessionsWithUndo(ids) {
+    try {
+      const deleted = await deleteSessions(ids);
+      await refreshHistory();
+      showToast(deleted.length === 1 ? 'Aufnahme gelöscht' : `${deleted.length} Aufnahmen gelöscht`, 6000, async () => {
+        try {
+          await restoreSessions(deleted);
+          await refreshHistory();
+          showToast(deleted.length === 1 ? 'Aufnahme wiederhergestellt' : `${deleted.length} Aufnahmen wiederhergestellt`);
+        } catch (err) {
+          console.error('Wiederherstellen fehlgeschlagen:', err);
+          showToast('Wiederherstellen fehlgeschlagen.');
+        }
+      });
+    } catch (err) {
+      console.error('Löschen fehlgeschlagen:', err);
+      showToast('Löschen fehlgeschlagen.');
+    }
   }
 
   function openHistoryDetail(sessionId) {
@@ -3372,7 +3484,33 @@ function initApp() {
     // History
     dom.historyList?.addEventListener('click', (ev) => {
       const card = ev.target.closest('[data-session-id]');
-      if (card) openHistoryDetail(card.dataset.sessionId);
+      if (card) onHistoryItemClick(card);
+    });
+    dom.btnHistoryMore?.addEventListener('click', () => {
+      state.historyLimit += 20;
+      renderHistory();
+    });
+    dom.btnHistorySelect?.addEventListener('click', () => {
+      setHistorySelection(new Set());
+      dom.btnHistoryAll?.focus();
+    });
+    dom.btnHistoryAll?.addEventListener('click', () => {
+      setHistorySelection(new Set(state.sessions.map((s) => s.id)));
+    });
+    dom.btnHistoryCancel?.addEventListener('click', () => {
+      setHistorySelection(null);
+      dom.btnHistorySelect?.focus();
+    });
+    dom.btnHistoryDelete?.addEventListener('click', () => {
+      const ids = [...(state.selectedSessionIds || [])];
+      if (!ids.length) return;
+      setHistorySelection(null);
+      deleteSessionsWithUndo(ids);
+    });
+    dom.btnToastUndo?.addEventListener('click', () => {
+      const undo = state.toastAction;
+      hideToast();
+      undo?.();
     });
 
     dom.btnHistClose?.addEventListener('click', () => {
@@ -3382,16 +3520,22 @@ function initApp() {
     dom.histBody?.addEventListener('click', async (ev) => {
       const delBtn = ev.target.closest('[data-action="delete-session"]');
       if (!delBtn) return;
-      await deleteSession(delBtn.dataset.sessionId);
-      state.sessions = await getRecentSessions(20);
       if (dom.historyDetailModal) dom.historyDetailModal.hidden = true;
-      renderHistory();
-      showToast('Verlaufseintrag gelöscht.');
+      // dataset liefert Text, die Datenbank kennt nur Zahlen als id
+      await deleteSessionsWithUndo([Number(delBtn.dataset.sessionId)]);
     });
 
     // Take Modal
     dom.btnTakeClose?.addEventListener('click', closeTakeModal);
     dom.btnTakeDismiss?.addEventListener('click', closeTakeModal);
+    dom.btnTakeDelete?.addEventListener('click', () => {
+      const id = state.currentTakeSessionId;
+      if (!id) return;
+      state.currentTakeSessionId = null;
+      state.currentTakeSummary = null;
+      closeTakeModal();
+      deleteSessionsWithUndo([id]);
+    });
     dom.btnTakeRetry?.addEventListener('click', () => {
       closeTakeModal();
       startRecording();
@@ -3610,7 +3754,7 @@ function initApp() {
     const loadedProfile = await getVoiceProfile();
     state.profile = loadedProfile && loadedProfile.calibrated ? loadedProfile : { ...DEFAULT_PROFILE };
     state.songs = await getAllSongs();
-    state.sessions = await getRecentSessions(20);
+    state.sessions = await getAllSessions();
 
     if (dom.wakeLockIndicator) dom.wakeLockIndicator.hidden = true;
     populateGeminiModelSelect();

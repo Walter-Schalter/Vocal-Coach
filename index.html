@@ -362,9 +362,19 @@
           <div class="card-head-row">
             <span class="card-label">Fortschritts-Historie</span>
             <span id="history-count" class="tiny-meta">0</span>
+            <button id="btn-history-select" class="btn-secondary history-btn" type="button" hidden>Auswählen</button>
           </div>
           <div id="history-list" class="history-list">
             <p class="empty-hint">Noch keine Aufnahmen gespeichert. Starte deinen ersten Take!</p>
+          </div>
+          <button id="btn-history-more" class="btn-secondary full-width history-btn" type="button" hidden>Mehr anzeigen</button>
+          <div id="history-select-bar" class="history-select-bar" role="group" aria-label="Aufnahmen auswählen" hidden>
+            <p id="history-select-info" class="tiny-meta" role="status"></p>
+            <div class="spotify-action-row">
+              <button id="btn-history-all" class="btn-secondary history-btn" type="button">Alle</button>
+              <button id="btn-history-cancel" class="btn-secondary history-btn" type="button">Abbrechen</button>
+              <button id="btn-history-delete" class="btn-secondary history-btn btn-danger-outline" type="button" disabled>Löschen (0)</button>
+            </div>
           </div>
         </article>
 
@@ -483,6 +493,7 @@
 
       <h2 id="take-modal-title" class="modal-title">Take-Auswertung</h2>
       <p id="take-song-subtitle" class="view-subtitle"></p>
+      <p id="take-not-saved" class="take-not-saved" role="status" hidden></p>
 
       <!-- Trockene Audio-Wiedergabe -->
       <div class="card">
@@ -546,6 +557,7 @@
         </div>
       </section>
 
+      <button id="btn-take-delete" class="btn-secondary full-width history-btn btn-danger-outline" type="button" hidden>Löschen</button>
       <div class="modal-thumb-actions two-col">
         <button id="btn-take-dismiss" class="btn-secondary" type="button">Fertig</button>
         <button id="btn-take-retry" class="btn-primary" type="button">Neuer Take</button>
@@ -565,7 +577,10 @@
     </div>
   </div>
 
-  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+  <div id="toast" class="toast" hidden role="status" aria-live="polite">
+    <span id="toast-text"></span>
+    <button id="btn-toast-undo" class="toast-undo" type="button" hidden>Rückgängig</button>
+  </div>
 
   <script type="module" src="./app.js"></script>
 </body>

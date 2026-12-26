@@ -591,16 +591,30 @@ export async function updateTakeSessionAiFeedback(sessionId, aiFeedback) {
   return existing;
 }
 
-export async function getRecentSessions(limit = 20) {
+/** Alle gespeicherten Takes, neueste zuerst. */
+export async function getAllSessions() {
   const db = await openDB();
   const tx = db.transaction('sessions', 'readonly');
   const all = await reqToPromise(tx.objectStore('sessions').getAll());
-  return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, limit);
+  return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
-export async function deleteSession(id) {
+/** Löscht alle genannten Takes in einer Transaktion und gibt sie unverändert zurück (für „Rückgängig“). */
+export async function deleteSessions(ids) {
   const db = await openDB();
   const tx = db.transaction('sessions', 'readwrite');
-  tx.objectStore('sessions').delete(id);
+  const store = tx.objectStore('sessions');
+  const records = await Promise.all(ids.map((id) => reqToPromise(store.get(id))));
+  for (const id of ids) store.delete(id);
+  await txComplete(tx);
+  return records.filter(Boolean);
+}
+
+/** Schreibt gelöschte Takes mit ursprünglicher id und Zeitstempel zurück. */
+export async function restoreSessions(records) {
+  const db = await openDB();
+  const tx = db.transaction('sessions', 'readwrite');
+  const store = tx.objectStore('sessions');
+  for (const record of records) store.put(record);
   await txComplete(tx);
 }
