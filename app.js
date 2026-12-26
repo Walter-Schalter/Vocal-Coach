@@ -968,6 +968,7 @@ function initApp() {
     recordedUrl: null,
     wakeLock: null,
     isRecording: false,
+    micBusy: false, // Mikrofon-Start oder Take-Auswertung läuft gerade
     recStartWallMs: 0,
 
     // Calibration
@@ -1176,6 +1177,7 @@ function initApp() {
 
   function switchTab(tabName) {
     if (!dom.views[tabName]) return;
+    if (tabName !== state.activeTab) finishActiveRecording();
     state.activeTab = tabName;
     for (const [key, view] of Object.entries(dom.views)) {
       if (!view) continue;
@@ -1313,16 +1315,24 @@ function initApp() {
     if (!state.audioCtx || state.audioCtx.state === 'closed') {
       state.audioCtx = new AudioCtx({ latencyHint: 'interactive' });
     }
-    if (state.audioCtx.state === 'suspended') {
-      await state.audioCtx.resume();
+    const ctx = state.audioCtx;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
     }
 
     if (!state.micStream || state.micStream.getAudioTracks().every((t) => t.readyState === 'ended')) {
-      state.micStream = await acquireMicStream();
+      const stream = await acquireMicStream();
+      if (state.audioCtx !== ctx) {
+        // Während der Mikrofon-Freigabe abgebrochen (Tab-Wechsel, App im Hintergrund)
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('Mikrofon-Start abgebrochen.');
+      }
+      state.micStream = stream;
     }
 
     if (!state.workletNode) {
-      await state.audioCtx.audioWorklet.addModule('./dsp-worklet.js');
+      await ctx.audioWorklet.addModule('./dsp-worklet.js');
+      if (state.audioCtx !== ctx) throw new Error('Mikrofon-Start abgebrochen.');
       state.workletNode = new AudioWorkletNode(state.audioCtx, 'vocal-dsp-processor');
       state.workletNode.port.onmessage = (event) => handleDspFrame(event.data);
 
@@ -1670,9 +1680,12 @@ function initApp() {
   // ─── Recording Start / Stop / Reset ───────────────────────────────────────
 
   async function startRecording() {
+    if (state.isRecording || state.micBusy) return;
+    state.micBusy = true;
     try {
       await ensureAudioPipeline();
       await acquireWakeLock();
+      if (!state.micStream) throw new Error('Mikrofon-Start abgebrochen.');
 
       state.analyzer.reset();
       state.holdDrill.reset();
@@ -1717,11 +1730,31 @@ function initApp() {
       }
     } catch (err) {
       console.error(err);
+      stopMicPipeline();
+      await releaseWakeLock();
       showToast(err.message || 'Mikrofon konnte nicht gestartet werden.');
+    } finally {
+      state.micBusy = false;
     }
   }
 
+  /** Vor Tab-Wechsel und Kalibrierung: laufenden Take auswerten bzw. einen Mikrofon-Start abbrechen. */
+  async function finishActiveRecording() {
+    if (state.isRecording) await stopRecordingAndEvaluate();
+    else if (state.micBusy) stopMicPipeline();
+  }
+
   async function stopRecordingAndEvaluate() {
+    if (!state.isRecording || state.micBusy) return;
+    state.micBusy = true;
+    try {
+      await evaluateTake();
+    } finally {
+      state.micBusy = false;
+    }
+  }
+
+  async function evaluateTake() {
     state.isRecording = false;
     state.lyricsPlaying = false;
     state.lyricsPaused = false;
@@ -1780,6 +1813,8 @@ function initApp() {
         aiFeedback: null
       });
       state.currentTakeSessionId = saved.id;
+      state.sessions = await getRecentSessions(20);
+      renderHistory();
     } catch (err) {
       console.warn('Take-Speicherung fehlgeschlagen:', err);
       state.currentTakeSessionId = null;
@@ -2629,7 +2664,8 @@ function initApp() {
     }
   };
 
-  function openCalibrationModal() {
+  async function openCalibrationModal() {
+    await finishActiveRecording();
     state.calActive = true;
     state.calStep = 1;
     state.calCollecting = false;
@@ -2674,13 +2710,18 @@ function initApp() {
   }
 
   async function startCalibrationStepMeasurement() {
+    if (state.micBusy) return;
+    state.micBusy = true;
     try {
       await ensureAudioPipeline();
       state.calCollector = new CalibrationCollector(state.calStep);
       state.calCollecting = true;
       updateCalibrationStepUI();
     } catch (err) {
+      stopMicPipeline();
       showToast(err.message || 'Mikrofon für Kalibrierung nicht bereit.');
+    } finally {
+      state.micBusy = false;
     }
   }
 
@@ -3284,6 +3325,7 @@ function initApp() {
         stopRecordingAndEvaluate();
       } else {
         stopMicPipeline();
+        if (state.calActive) updateCalibrationStepUI();
       }
     };
 
@@ -3436,7 +3478,7 @@ function initApp() {
       openCalibrationModal();
     } else if (needsRecalibration(state.profile) && !localStorage.getItem(LS_RECAL_ASKED)) {
       localStorage.setItem(LS_RECAL_ASKED, '1');
-      openCalibrationModal();
+      await openCalibrationModal();
       if (dom.calStatusHint) {
         dom.calStatusHint.textContent =
           'Deine Übergangszone wurde bisher ungenau gemessen. Bitte miss einmal neu – dein altes Profil bleibt bis dahin erhalten.';

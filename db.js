@@ -199,8 +199,8 @@ export function parsePlaylistJson(input) {
     if (!entry || typeof entry !== 'object') continue;
     const rawSpotifyId = entry.spotifyId ?? entry.spotify_id ?? entry.trackId ?? '';
     const spotifyId = String(rawSpotifyId || '').trim() || null;
-    const title = String(entry.title || entry.trackName || entry.name || 'Unbekannter Titel').trim();
-    const artist = String(entry.artist || entry.artistName || 'Unbekannter Artist').trim();
+    const title = String(entry.title || entry.trackName || entry.name || UNKNOWN_TITLE).trim();
+    const artist = String(entry.artist || entry.artistName || UNKNOWN_ARTIST).trim();
     const album = String(entry.album || entry.albumName || '').trim();
 
     let durationSec = 0;
@@ -237,6 +237,58 @@ export function parsePlaylistJson(input) {
     version: 1,
     songs
   };
+}
+
+const UNKNOWN_TITLE = 'Unbekannter Titel';
+const UNKNOWN_ARTIST = 'Unbekannter Artist';
+
+/**
+ * Gleicht Playlist-Songs mit der Bibliothek ab: zuerst über spotifyId, sonst über Titel + Artist,
+ * wenn mindestens einer Seite die spotifyId fehlt. Fehlende Angaben überschreiben nichts.
+ */
+export function mergePlaylistSongs(existing, songs, now = Date.now()) {
+  const nameKey = (s) =>
+    [s.title, s.artist].map((v) => String(v || '').trim().toLowerCase()).join('\n');
+  const library = [...existing];
+  const records = [];
+  let importedCount = 0;
+  let updatedCount = 0;
+
+  songs.forEach((song, idx) => {
+    const byId = song.spotifyId ? library.findIndex((s) => s.spotifyId === song.spotifyId) : -1;
+    const prevIdx = byId >= 0 || song.title === UNKNOWN_TITLE
+      ? byId
+      : library.findIndex(
+          (s) => !(s.spotifyId && song.spotifyId) && nameKey(s) === nameKey(song)
+        );
+    const prev = library[prevIdx];
+
+    const record = {
+      ...song,
+      id: prev?.id ?? (song.spotifyId ? `spotify:${song.spotifyId}` : `playlist:${now}:${idx}`),
+      createdAt: prev?.createdAt || now,
+      updatedAt: now + idx
+    };
+    if (prev) {
+      for (const [key, value] of Object.entries(prev)) {
+        const isMissing =
+          !record[key] ||
+          (Array.isArray(record[key]) && record[key].length === 0) ||
+          record[key] === UNKNOWN_TITLE ||
+          record[key] === UNKNOWN_ARTIST;
+        if (isMissing) record[key] = value;
+      }
+      record.hasSynced = Boolean(record.syncedLyrics);
+      library[prevIdx] = record;
+      updatedCount += 1;
+    } else {
+      library.push(record);
+      importedCount += 1;
+    }
+    records.push(record);
+  });
+
+  return { records, importedCount, updatedCount };
 }
 
 // ─── Song-, Profil- & Session-Speicher ───────────────────────────────────────
@@ -333,53 +385,15 @@ export async function importPlaylistPackage(input) {
   const store = tx.objectStore('songs');
   const existing = await reqToPromise(store.getAll());
 
-  const bySpotifyId = new Map();
-  for (const s of existing) {
-    if (s.spotifyId) {
-      bySpotifyId.set(s.spotifyId, s);
-    }
-  }
-
-  const now = Date.now();
-  let importedCount = 0;
-  let updatedCount = 0;
-  const savedRecords = [];
-
-  pkg.songs.forEach((song, idx) => {
-    const prev = song.spotifyId ? bySpotifyId.get(song.spotifyId) : null;
-    const recordId = prev
-      ? prev.id
-      : song.spotifyId
-        ? `spotify:${song.spotifyId}`
-        : `playlist:${now}:${idx}`;
-
-    const record = {
-      ...(prev || {}),
-      ...song,
-      id: recordId,
-      createdAt: prev?.createdAt || now,
-      updatedAt: now + idx
-    };
-
-    store.put(record);
-    savedRecords.push(record);
-    if (song.spotifyId) {
-      bySpotifyId.set(song.spotifyId, record);
-    }
-
-    if (prev) {
-      updatedCount += 1;
-    } else {
-      importedCount += 1;
-    }
-  });
+  const { records, importedCount, updatedCount } = mergePlaylistSongs(existing, pkg.songs);
+  records.forEach((record) => store.put(record));
 
   await txComplete(tx);
   return {
     importedCount,
     updatedCount,
     totalCount: importedCount + updatedCount,
-    songs: savedRecords
+    songs: records
   };
 }
 

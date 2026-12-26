@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as app from '../app.js';
+import * as db from '../db.js';
 
 // ─── Synthetische Tonhöhen-Frames (50 fps, midi mit der früheren EMA geglättet wie in der App) ───
 
@@ -173,4 +174,44 @@ test('A4: mehrere Erfolge pro Aufnahme', () => {
     ...frames(6, () => 57, 7000)
   ]);
   assert.equal(st.completions, 2);
+});
+
+// ─── C16: Playlist-Import ────────────────────────────────────────────────────
+
+const importSongs = (existing, songs) =>
+  db.mergePlaylistSongs(existing, db.parsePlaylistJson({ version: 1, songs }).songs, 1000);
+
+test('C16: leere Angaben überschreiben vorhandenen Text und Noten nicht', () => {
+  const old = {
+    id: 'spotify:x', spotifyId: 'x', title: 'Lied', artist: 'Band', album: 'Album', durationSec: 200,
+    notes: [[1, 2, 60]], syncedLyrics: '[00:01.00] la', plainLyrics: 'la', hasSynced: true, createdAt: 5
+  };
+  const { records, updatedCount } = importSongs([old], [{ spotifyId: 'x', title: 'Lied neu', artist: 'Band' }]);
+  assert.equal(updatedCount, 1);
+  const { updatedAt, source, ...rest } = records[0];
+  assert.deepEqual(rest, { ...old, title: 'Lied neu' });
+
+  const next = importSongs([old], [{ spotifyId: 'x', title: 'Lied', artist: 'Band', notes: [[3, 4, 62]] }]).records[0];
+  assert.deepEqual(next.notes, [[3, 4, 62]]);
+  assert.equal(next.syncedLyrics, old.syncedLyrics);
+});
+
+test('C16: Songs ohne spotifyId werden über Titel + Artist erkannt', () => {
+  const lib = [
+    { id: 'lrclib:1', spotifyId: null, title: 'Lied', artist: 'Band', plainLyrics: 'la' },
+    { id: 'spotify:y', spotifyId: 'y', title: 'Anderes', artist: 'Band' }
+  ];
+  const res = importSongs(lib, [
+    { title: ' lied ', artist: 'BAND' },
+    { title: 'Anderes', artist: 'Band' },
+    { title: 'Anderes', artist: 'Band', spotifyId: 'z' },
+    { title: 'Lied', artist: 'Andere Band' },
+    { title: 'Lied', artist: 'Andere Band' }
+  ]);
+  assert.deepEqual(res.records.slice(0, 3).map((r) => r.id), ['lrclib:1', 'spotify:y', 'spotify:z']);
+  assert.equal(res.records[0].plainLyrics, 'la');
+  assert.equal(res.records[1].spotifyId, 'y');
+  assert.equal(res.records[3].id, res.records[4].id);
+  assert.equal(res.importedCount, 2);
+  assert.equal(res.updatedCount, 3);
 });
