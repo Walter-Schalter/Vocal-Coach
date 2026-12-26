@@ -78,3 +78,21 @@ test('Backup: ungültige Dateien werden abgelehnt und ändern nichts', async () 
   }
   assert.deepEqual(await content(), before);
 });
+
+test('Backup: fehlende Stabilität (null) wird nirgends zu 0', async () => {
+  clearAll();
+  const saved = await db.saveTakeSession({ songTitle: 'Schnell', stabilityPct: null });
+  assert.equal(saved.stabilityPct, null);
+  const file = await db.exportBackup();
+  clearAll();
+  await db.importBackup(file);
+  assert.equal([...stores.sessions.values()][0].stabilityPct, null);
+
+  // Auch ein abweichendes Backup desselben Takes überschreibt null nicht, KI-Feedback kommt dazu
+  const other = JSON.parse(file);
+  Object.assign(other.sessions[0], { stabilityPct: 0, aiScore: 80, aiFeedback: feedback });
+  await db.importBackup(JSON.stringify(other));
+  const [session] = stores.sessions.values();
+  assert.equal(session.stabilityPct, null);
+  assert.equal(session.aiScore, 80);
+});

@@ -394,7 +394,10 @@ export async function importBackup(text) {
     // Die id wird je Gerät vergeben, der Zeitstempel in ms kennzeichnet den Take
     const local = localSessions.find((s) => s.createdAt === session.createdAt);
     if (local) {
-      sessionStore.put(fillMissing(local, session));
+      // Derselbe Take: fehlen kann nur ein später angefordertes KI-Feedback
+      if (!local.aiFeedback && session.aiFeedback) {
+        sessionStore.put({ ...local, aiScore: session.aiScore, aiFeedback: session.aiFeedback });
+      }
     } else {
       sessionStore.add(session);
       newSessions += 1;
@@ -553,7 +556,7 @@ export async function saveTakeSession(session) {
     songArtist: session.songArtist || '',
     modeLabel: session.modeLabel || 'Singen',
     durationSec: session.durationSec || 0,
-    stabilityPct: session.stabilityPct ?? 0,
+    stabilityPct: session.stabilityPct ?? null,
     minNote: session.minNote || '–',
     maxNote: session.maxNote || '–',
     rangeText: session.rangeText || '–',

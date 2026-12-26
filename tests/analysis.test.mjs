@@ -85,6 +85,47 @@ test('A1: Zufalls-Drift und gleichmäßiges Wegdriften < 50 %', () => {
   }
 });
 
+/** Sprech-ähnlich: kurze Silben mit ständig gleitender Tonhöhe und Konsonanten-Pausen. */
+function speech(durationSec, seed) {
+  const rnd = seededRandom(seed);
+  const out = [];
+  while (out.length < durationSec * 50) {
+    const start = 48 + rnd() * 8;
+    const slope = (rnd() < 0.5 ? -1 : 1) * (10 + rnd() * 10);
+    out.push(...frames(0.12 + rnd() * 0.15, (t) => start + slope * t, out.length * FRAME_MS));
+    out.push(...silence(0.1, out.length * FRAME_MS));
+  }
+  return out;
+}
+
+test('Stabilität: gesprochen, zu kurz oder still = null statt Zufallswert', () => {
+  for (let seed = 1; seed <= 20; seed += 1) {
+    assert.equal(analyze(speech(10, seed)).stabilityPct, null);
+  }
+  assert.equal(analyze(frames(1.5, () => 60)).stabilityPct, null);
+  assert.equal(analyze(silence(3, 0)).stabilityPct, null);
+  assert.ok(analyze(frames(2.5, () => 60)).stabilityPct >= 95);
+});
+
+test('Stabilität: null erscheint als „–“ mit Hinweis und fehlt im KI-Prompt', () => {
+  assert.equal(app.formatStability(null), '– (Zu wenig gehaltene Töne)');
+  assert.equal(app.formatStability(0), '0 %');
+  const prompt = (stabilityPct) => ai.buildCoachPrompts({ stats: { durationSec: 9, stabilityPct } }).userPrompt;
+  assert.doesNotMatch(prompt(null), /Stabilität|null/);
+  assert.match(prompt(88), /Ton-Stabilität 88 %/);
+});
+
+test('Tonumfang: einzelne Fehlmessungen zählen nicht, kurze saubere Noten schon', () => {
+  const glitched = (t, i) => (i === 50 ? 72 : i === 90 || i === 91 ? 41 : 60);
+  assert.equal(analyze(frames(3, glitched)).rangeText, 'C4 – C4');
+
+  const melody = frames(1.6, (t) => SCALE[Math.min(7, Math.floor(t / 0.2 + 1e-9))]);
+  assert.equal(analyze(melody).rangeText, 'C4 – G4');
+  const single = [...frames(1, () => 60), ...silence(0.2, 1000), ...frames(0.2, () => 69, 1200)];
+  assert.equal(analyze(single).rangeText, 'C4 – A4');
+  assert.equal(analyze(frames(3, vibrato(60, 60, 5.5))).minNote, 'C4');
+});
+
 // ─── A2: Abgesackte Phrasenenden ─────────────────────────────────────────────
 
 const phraseSags = (dur, midiAt) =>

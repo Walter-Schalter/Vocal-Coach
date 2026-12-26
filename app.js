@@ -107,6 +107,11 @@ export function formatAiScore(score, unit = '') {
   return Number.isFinite(score) ? `${score}${unit}` : '–';
 }
 
+/** Stabilität als Text; null = zu wenig gehaltene Töne für eine ehrliche Aussage. */
+export function formatStability(pct) {
+  return Number.isFinite(pct) ? `${pct} %` : '– (Zu wenig gehaltene Töne)';
+}
+
 export function classifyVocalZone(midi, profile) {
   if (!Number.isFinite(midi) || !profile || !Number.isFinite(profile.passaggioMidi)) {
     return { zone: 'none', label: 'Bereich offen' };
@@ -635,6 +640,15 @@ export class TakeAnalyzer {
     return false;
   }
 
+  /** Tonumfang: nur Tonhöhen, die ~100 ms innerhalb eines Halbtons gehalten werden (keine Einzel-Ausreißer). */
+  _updateRange(ts) {
+    const midis = this.tailFrames.map((f) => f.midi);
+    if (ts - this.tailFrames[0].ts < 90 || Math.max(...midis) - Math.min(...midis) > 1) return;
+    const held = medianOf(midis);
+    if (this.minMidi === null || held < this.minMidi) this.minMidi = held;
+    if (this.maxMidi === null || held > this.maxMidi) this.maxMidi = held;
+  }
+
   _setHint(text, severity, nowTs) {
     if (
       nowTs < this.activeHint.lockedUntil &&
@@ -667,9 +681,6 @@ export class TakeAnalyzer {
     if (!isVoiced) return;
 
     this.voicedFrames += 1;
-    if (this.minMidi === null || midi < this.minMidi) this.minMidi = midi;
-    if (this.maxMidi === null || midi > this.maxMidi) this.maxMidi = midi;
-
     const rawMidi = Number.isFinite(frame.rawMidi) ? frame.rawMidi : midi;
     const dt = this.phraseStartTs !== null ? Math.max(0, ts - this.lastVoicedTs) : 0;
     if (this.phraseStartTs === null) this.phraseStartTs = ts;
@@ -677,6 +688,7 @@ export class TakeAnalyzer {
 
     this.tailFrames.push({ ts, midi: rawMidi });
     while (this.tailFrames[0].ts <= ts - 120) this.tailFrames.shift();
+    this._updateRange(ts);
 
     if (this._judgeStability(rawMidi, ts)) {
       this.steadyRunMs += dt;
@@ -709,9 +721,11 @@ export class TakeAnalyzer {
     const durationSec = this.startTs !== null
       ? Math.max(1, Math.round(((this.lastTs ?? endTs) - this.startTs) / 1000))
       : 0;
-    const stabilityPct = this.judgedFrames > 0
+    // Unter 2 s (100 Frames bei 50 fps) oder unter der Hälfte bewerteter Frames wäre der Wert Zufall
+    const isJudgeable = this.judgedFrames >= 100 && this.judgedFrames >= this.voicedFrames * 0.5;
+    const stabilityPct = isJudgeable
       ? Math.round((this.stableFrames / this.judgedFrames) * 100)
-      : 0;
+      : null;
     const hasRange = this.minMidi !== null && this.maxMidi !== null;
     const minNote = hasRange ? midiToNoteName(this.minMidi) : '--';
     const maxNote = hasRange ? midiToNoteName(this.maxMidi) : '--';
@@ -1547,7 +1561,9 @@ function initApp() {
       }
     }
     if (dom.liveStabilityBadge) {
-      dom.liveStabilityBadge.textContent = `Stabilität ${summary.stabilityPct} %`;
+      dom.liveStabilityBadge.textContent = summary.voicedFrames > 0
+        ? `Stabilität ${formatStability(summary.stabilityPct)}`
+        : 'Stabilität –';
     }
 
     if (frame && frame.voiced && Number.isFinite(frame.midi)) {
@@ -2869,7 +2885,7 @@ function initApp() {
         ? `${state.activeSong.title} – ${state.activeSong.artist} · ${formatClock(summary.durationSec)}`
         : `Freier Gesang · ${formatClock(summary.durationSec)}`;
     }
-    if (dom.takeStabilityVal) dom.takeStabilityVal.textContent = `${summary.stabilityPct} %`;
+    if (dom.takeStabilityVal) dom.takeStabilityVal.textContent = formatStability(summary.stabilityPct);
     if (dom.takeRangeVal) dom.takeRangeVal.textContent = summary.rangeText;
     if (dom.takeSagVal) dom.takeSagVal.textContent = String(summary.saggingPhrases);
 
@@ -3073,12 +3089,12 @@ function initApp() {
         });
         const scoreStr = s.aiFeedback
           ? formatAiScore(s.aiScore, ' Pkt')
-          : `${s.stabilityPct ?? 0} %`;
+          : Number.isFinite(s.stabilityPct) ? `${s.stabilityPct} %` : '–';
         return `
           <button type="button" class="history-item" data-session-id="${escapeHtml(s.id)}">
             <div>
               <span class="history-item-title">${escapeHtml(s.songTitle || 'Freies Singen')}</span>
-              <span class="history-item-meta">${dateStr} · Stabilität ${s.stabilityPct ?? 0}% · ${escapeHtml(s.rangeText || '–')}</span>
+              <span class="history-item-meta">${dateStr} · Stabilität ${formatStability(s.stabilityPct)} · ${escapeHtml(s.rangeText || '–')}</span>
             </div>
             <span class="history-item-score">${scoreStr}</span>
           </button>
@@ -3099,7 +3115,7 @@ function initApp() {
     const fb = s.aiFeedback;
     let html = `
       <div class="metrics-grid">
-        <div class="metric-box"><span class="metric-label">Stabilität</span><strong class="metric-value">${s.stabilityPct ?? 0} %</strong></div>
+        <div class="metric-box"><span class="metric-label">Stabilität</span><strong class="metric-value">${formatStability(s.stabilityPct)}</strong></div>
         <div class="metric-box"><span class="metric-label">Tonumfang</span><strong class="metric-value">${escapeHtml(s.rangeText || '–')}</strong></div>
         <div class="metric-box"><span class="metric-label">Abgesackt</span><strong class="metric-value">${s.saggingPhrases ?? 0}</strong></div>
       </div>
